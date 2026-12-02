@@ -1052,6 +1052,68 @@ def test_biohub_preservation_method_defaults_to_unknown():
     assert list(biohub_df_missing["preservation_method"]) == ["unknown", "unknown", "unknown"]
 
 
+def test_biohub_source_from_every_sample_type():
+    f = make_flattener()
+    main_df = pd.DataFrame(
+        {
+            "raw_file_samples": ["S1", "S2", "S3", "S4"],
+            "human_donors_taxa_term_id": ["NCBITaxon:9606"] * 4,
+            "tissues_sources_title": ["JAX", None, None, None],
+            "cell_lines_sources_title": [None, "ATCC", None, None],
+            "organoids_sources_title": [None, None, "Vendor O", None],
+            "primary_cell_cultures_sources_title": [None, None, None, "Vendor P"],
+        }
+    )
+
+    biohub_df = f.create_biohub_dataframe(main_df)
+
+    assert list(biohub_df.columns).count("source") == 1
+    assert list(biohub_df["source"]) == ["JAX", "ATCC", "Vendor O", "Vendor P"]
+    assert not [c for c in biohub_df.columns if c.endswith("_sources_title")]
+
+
+def test_biohub_omits_source_without_sources_title():
+    f = make_flattener()
+    main_df = pd.DataFrame(
+        {
+            "raw_file_samples": ["S1"],
+            "human_donors_taxa_term_id": ["NCBITaxon:9606"],
+        }
+    )
+
+    biohub_df = f.create_biohub_dataframe(main_df)
+
+    assert "source" not in biohub_df.columns
+
+
+def test_multiplexed_biohub_keeps_per_sample_cell_line_source():
+    f = make_flattener()
+    main_df = pd.DataFrame(
+        {
+            "raw_matrix_file_uuid": ["uuid-rmf1"],
+            "raw_matrix_file_alias": ["rmf1"],
+            "raw_matrix_files_is_multiplexed": [True],
+            "raw_file_samples": ["C1; C2"],
+            "human_donors_taxa_term_id": ["NCBITaxon:9606"],
+            "cell_lines_sources_title": ["ATCC; Vendor X"],
+        }
+    )
+    sample_df = pd.DataFrame(
+        {
+            "raw_matrix_file_uuid": ["uuid-rmf1", "uuid-rmf1"],
+            "raw_matrix_file_alias": ["rmf1", "rmf1"],
+            "cell_lines_sample_name": ["C1", "C2"],
+            "human_donors_taxa_term_id": ["NCBITaxon:9606", "NCBITaxon:9606"],
+            "cell_lines_sources_title": ["ATCC", "Vendor X"],
+        }
+    )
+
+    biohub_df = f.create_biohub_dataframe(f.biohub_source_dataframe(main_df, sample_df))
+    by_name = biohub_df.set_index("sample_name")
+
+    assert list(by_name.loc[["C1", "C2"], "source"]) == ["ATCC", "Vendor X"]
+
+
 # --- multiplexed raw matrix files: one file carrying several samples ---
 
 MULTIPLEX_CONFIGS = Configs(
