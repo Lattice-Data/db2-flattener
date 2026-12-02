@@ -209,6 +209,8 @@ PROP_MAP_SAMPLES = {
     "tissues_developmental_stages_term_name": "donor_dev_stage",
     "tissues_sources_title": "source",
     "cell_lines_sources_title": "source",
+    "organoids_sources_title": "source",
+    "primary_cell_cultures_sources_title": "source",
     "experimental_conditions_summary": "experimental_condition_summary",
     "experimental_conditions_controlled_terms_term_name": "experimental_condition_term",
     "genetic_modifications_aliases": "genetic_modification_alias",

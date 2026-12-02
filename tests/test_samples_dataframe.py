@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from db2_flattener.flatten.flattener import DB2Flattener
 from db2_flattener.schema.constants import (
@@ -48,6 +49,8 @@ def test_prop_map_samples_names():
     assert PROP_MAP_SAMPLES["tissues_developmental_stages_term_name"] == "donor_dev_stage"
     assert PROP_MAP_SAMPLES["tissues_sources_title"] == "source"
     assert PROP_MAP_SAMPLES["cell_lines_sources_title"] == "source"
+    assert PROP_MAP_SAMPLES["organoids_sources_title"] == "source"
+    assert PROP_MAP_SAMPLES["primary_cell_cultures_sources_title"] == "source"
     assert PROP_MAP_SAMPLES["experimental_conditions_summary"] == "experimental_condition_summary"
     assert (
         PROP_MAP_SAMPLES["experimental_conditions_controlled_terms_term_name"]
@@ -167,6 +170,49 @@ def test_create_samples_dataframe_maps_cell_line_source_and_barcodes():
     assert list(result["sample_probe_barcode"]) == ["BC010|CR010"]
     assert "cell_lines_sources_title" not in result.columns
     assert "cell_lines_multiplexing_barcodes" not in result.columns
+
+
+@pytest.mark.parametrize("prefix", ["organoids", "primary_cell_cultures"])
+def test_create_samples_dataframe_maps_organoid_and_primary_culture_source(prefix):
+    flattener = make_flattener()
+    sample_df = pd.DataFrame(
+        {
+            "sample_alias": ["s1"],
+            f"{prefix}_sources_title": ["Vendor X"],
+        }
+    )
+
+    result = flattener.create_samples_dataframe(sample_df)
+
+    assert list(result["source"]) == ["Vendor X"]
+    assert f"{prefix}_sources_title" not in result.columns
+
+
+def test_create_samples_dataframe_source_from_every_sample_type():
+    flattener = make_flattener()
+    sample_df = pd.DataFrame(
+        {
+            "sample_alias": ["t1", "cl1", "o1", "p1"],
+            "tissues_sources_title": ["JAX", None, None, None],
+            "cell_lines_sources_title": [None, "ATCC", None, None],
+            "organoids_sources_title": [None, None, "Vendor O", None],
+            "primary_cell_cultures_sources_title": [None, None, None, "Vendor P"],
+        }
+    )
+
+    result = flattener.create_samples_dataframe(sample_df)
+
+    assert list(result.columns).count("source") == 1
+    assert list(result["source"]) == ["JAX", "ATCC", "Vendor O", "Vendor P"]
+
+
+def test_create_samples_dataframe_omits_source_without_sources_title():
+    flattener = make_flattener()
+    sample_df = pd.DataFrame({"sample_alias": ["s1"]})
+
+    result = flattener.create_samples_dataframe(sample_df)
+
+    assert "source" not in result.columns
 
 
 def test_create_samples_dataframe_plate_library_names_barcode_column_hash_index():
