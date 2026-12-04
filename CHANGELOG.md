@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changes
+
+- GEO `source` now also reads Source titles from cell lines, organoids and
+  primary cell cultures, not just tissues.
+- BIOHUB samples templates gain a `source` column with Source titles from
+  tissues, cell lines, organoids and primary cell cultures.
+- SAMPLES `source` now also reads Source titles from organoids and primary cell
+  cultures, alongside tissues and cell lines.
+- On all three sheets the column is omitted when no sample has a Source title, and
+  left blank (no default) for a sample without one.
+
 ## 2.0.0
 
 ### Breaking changes

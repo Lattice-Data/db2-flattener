@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from db2_flattener.flatten.flattener import DB2Flattener
 from db2_flattener.schema.constants import (
@@ -62,6 +63,9 @@ def test_prop_map_geo_keeps_library_strategy():
     assert PROP_MAP_GEO["tissues_selection_methods"] == "selection_methods"
     assert PROP_MAP_GEO["droplet_based_libraries_dbxrefs"] == "*SRA Experiment or Run"
     assert PROP_MAP_GEO["tissues_sources_title"] == "source"
+    assert PROP_MAP_GEO["cell_lines_sources_title"] == "source"
+    assert PROP_MAP_GEO["organoids_sources_title"] == "source"
+    assert PROP_MAP_GEO["primary_cell_cultures_sources_title"] == "source"
     assert PROP_MAP_GEO["cell_lines_intended_cell_types_term_name"] == "**cell type"
     assert PROP_MAP_GEO["tissues_enriched_cell_types_term_name"] == "**cell type"
     assert PROP_MAP_GEO["primary_cell_cultures_enriched_cell_types_term_name"] == "**cell type"
@@ -349,6 +353,55 @@ def test_create_geo_dataframe_maps_tissues_sources_title_to_source():
 
     assert list(geo_df["source"]) == ["Vendor X"]
     assert "tissues_sources_title" not in geo_df.columns
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["cell_lines", "organoids", "primary_cell_cultures"],
+)
+def test_create_geo_dataframe_maps_non_tissue_sources_title_to_source(prefix):
+    flattener = make_flattener()
+    row = gex_row(
+        tissues_sample_terms_term_name=None,
+        tissues_enriched_cell_types_term_name=None,
+        tissues_developmental_stages_term_name=None,
+        **{f"{prefix}_sources_title": "ATCC"},
+    )
+    main_df = pd.DataFrame([row]).dropna(axis=1, how="all")
+
+    geo_df = flattener.create_geo_dataframe(main_df)
+
+    assert list(geo_df["source"]) == ["ATCC"]
+    assert f"{prefix}_sources_title" not in geo_df.columns
+
+
+def test_create_geo_dataframe_omits_source_without_sources_title():
+    flattener = make_flattener()
+    main_df = pd.DataFrame([gex_row()]).dropna(axis=1, how="all")
+
+    geo_df = flattener.create_geo_dataframe(main_df)
+
+    assert "source" not in geo_df.columns
+
+
+def test_create_geo_dataframe_merges_tissue_and_cell_line_sources_per_library():
+    flattener = make_flattener()
+    main_df = pd.DataFrame(
+        [
+            gex_row(raw_file_samples="tissue1", tissues_sources_title="JAX"),
+            gex_row(
+                raw_file_samples="line1",
+                tissues_sample_terms_term_name=None,
+                cell_lines_sources_title="ATCC",
+            ),
+        ]
+    )
+
+    geo_df = flattener.create_geo_dataframe(main_df)
+
+    assert len(geo_df) == 1
+    assert list(geo_df.columns).count("source") == 1
+    assert geo_df.loc[0, "source"] == ["JAX", "ATCC"]
 
 
 def test_create_geo_dataframe_empty_when_dbxrefs_have_no_sra():
