@@ -33,6 +33,13 @@ GUIDE_ROWS = pd.DataFrame(
     }
 )
 
+TSV_DATA = """guide_id\tguide_protospacer\tguide_role\tguide_PAM\tguide_target_gene_id\tguide_target_gene_name\textra_col
+#This\trow\tshould\tbe\tignored\twhen\tloading
+g1\tACGT\ttargeting\tNGG\tENSG1\tGENE1\tdrop-me
+g2\tTGCA\tnon-targeting\tNGG\t""\t""\tdrop-me
+#Now\ta\tsecond\trow\tto\tignore\tloading
+"""
+
 GM_AAA = "/genetic_modifications/aaa/"
 GM_BBB = "/genetic_modifications/bbb/"
 LIB_A = "/droplet_based_libraries/lib-a/"
@@ -551,7 +558,7 @@ def test_download_file_uses_lattice_download_url(monkeypatch):
 
 
 def test_read_tabular_file_uses_s3_uri(monkeypatch):
-    def fake_read_csv(path, sep=None):
+    def fake_read_csv(path, sep=None, comment="#"):
         assert path == GUIDE_FILE["s3_uri"]
         assert sep == "\t"
         return GUIDE_ROWS.copy()
@@ -564,10 +571,10 @@ def test_read_tabular_file_uses_s3_uri(monkeypatch):
 def test_read_tabular_file_falls_back_to_lattice(monkeypatch, capsys):
     real_read_csv = pd.read_csv
 
-    def fake_read_csv(path, sep=None):
+    def fake_read_csv(path, sep=None, comment="#"):
         if isinstance(path, str) and path.startswith("s3://"):
             raise PermissionError("AccessDenied")
-        return real_read_csv(path, sep=sep)
+        return real_read_csv(path, sep=sep, comment=comment)
 
     monkeypatch.setattr("db2_flattener.gather.lattice.pd.read_csv", fake_read_csv)
     monkeypatch.setattr(
@@ -588,6 +595,21 @@ def test_read_tabular_file_sniffs_tsv_without_format_hints(monkeypatch):
     result = read_tabular_file({"@id": "/tabular_files/abc/"}, connection=SimpleNamespace())
     assert list(result.columns) == ["guide_id", "guide_role"]
     assert list(result["guide_id"]) == ["g1"]
+
+
+def test_read_tabular_file_ignores_comment_lines(monkeypatch):
+    assert "ignored" in TSV_DATA
+    assert "second" in TSV_DATA
+    monkeypatch.setattr(
+        "db2_flattener.gather.lattice.download_file",
+        lambda object_id, connection: TSV_DATA.encode(),
+    )
+    result = read_tabular_file({"@id": "/tabular_files/abc/"}, connection=SimpleNamespace())
+    assert result.shape == GUIDE_ROWS.shape
+    assert result.shape[0] == 2  # 2 rows loaded and not 4
+    assert list(result.columns) == list(GUIDE_ROWS.keys())
+    assert list(result["guide_id"]) == ["g1", "g2"]
+    assert list(result["guide_role"]) == ["targeting", "non-targeting"]
 
 
 def test_biohub_set_prefers_gathered_tabular_file(monkeypatch):
@@ -613,7 +635,7 @@ def test_create_guide_metadata_reuses_resolved_file_info(monkeypatch):
 
 
 def test_read_tabular_file_requires_id_when_s3_fails(monkeypatch):
-    def fake_read_csv(path, sep=None):
+    def fake_read_csv(path, sep=None, comment="#"):
         raise PermissionError("AccessDenied")
 
     monkeypatch.setattr("db2_flattener.gather.lattice.pd.read_csv", fake_read_csv)

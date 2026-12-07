@@ -164,8 +164,8 @@ def _separator_for_file(file_info):
 def _read_csv_kwargs(file_info):
     sep = _separator_for_file(file_info)
     if sep is None:
-        return {"sep": None, "engine": "python"}
-    return {"sep": sep}
+        return {"sep": None, "comment": "#", "engine": "python"}
+    return {"sep": sep, "comment": "#"}
 
 
 def download_file(object_id, connection):
