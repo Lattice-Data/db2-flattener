@@ -42,8 +42,11 @@ SRA_FILE_ATTRIBUTE_MAP = {
     "library_layout": "library_layout",
     "design_description": "library_construction_protocol",
 }
-SRA_FILE_DATA_TYPE = "generic-data"
+SRA_FILE_DATA_TYPE = "sra-run-fastq"
+DEFAULT_S3_BUCKET = "submissions-bcp-sra"
 FILENAME_COL_RE = re.compile(r"^filename(\d*)$")
+# Hidden SRA_FILE column: the library_ID before CRISPR's .1, .2, … per-set suffix
+SRA_LIBRARY_KEY_COL = "_sra_library_id"
 
 
 def load_sra_submission_config(path=None) -> dict:
@@ -95,6 +98,54 @@ def _filename_columns(columns) -> list[str]:
     """filename, filename2, ... filenameN in numeric order."""
     names = [col for col in columns if FILENAME_COL_RE.match(col)]
     return sorted(names, key=lambda col: int(FILENAME_COL_RE.match(col).group(1) or 1))
+
+
+def s3_cloud_url(bucket: str, prefix: str, filename) -> str:
+    """s3://{bucket}/{prefix}/{filename}, ignoring stray slashes and an s3:// on bucket."""
+    bucket = str(bucket).strip().removeprefix("s3://").strip("/")
+    parts = [bucket, str(prefix).strip().strip("/"), _text(filename).lstrip("/")]
+    return "s3://" + "/".join(part for part in parts if part)
+
+
+def _filename_col(n: int) -> str:
+    return "filename" if n == 1 else f"filename{n}"
+
+
+def merge_library_rows(files_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    One row per library: rows sharing SRA_LIBRARY_KEY_COL (a CRISPR library split
+    into one row per SequenceFileSet) become one row. That row keeps the first
+    row's other values, takes back the unsuffixed library_ID, and lists every
+    row's files in order as filename, filename2, …. Other rows pass through as
+    they are.
+    """
+    if files_df is None or files_df.empty or SRA_LIBRARY_KEY_COL not in files_df.columns:
+        return files_df
+    # A row with no key is its own library
+    keys = files_df[SRA_LIBRARY_KEY_COL].astype(object)
+    keys = keys.where(
+        keys.notna(), pd.Series(files_df.index, index=files_df.index).map("_row{}".format)
+    )
+    if not keys.duplicated().any():
+        return files_df
+
+    filename_cols = _filename_columns(files_df.columns)
+    rows = []
+    for _, group in files_df.groupby(keys, sort=False):
+        row = group.iloc[0].copy()
+        if len(group) > 1:
+            names = [
+                name
+                for _, part in group.iterrows()
+                for name in (part[col] for col in filename_cols)
+                if not is_empty(name)
+            ]
+            row = row.drop(filename_cols)
+            for n, name in enumerate(names, start=1):
+                row[_filename_col(n)] = name
+            row["library_ID"] = row[SRA_LIBRARY_KEY_COL]
+        rows.append(row)
+    return pd.DataFrame(rows).reset_index(drop=True)
 
 
 def _add_description(root, config, release_date, comment):
@@ -151,12 +202,13 @@ def _add_biosample_action(root, namespace, row: pd.Series):
     _identifier(add_data, namespace, sample_name)
 
 
-def _add_files_action(root, namespace, project_spuid, row: pd.Series, filename_cols):
+def _add_files_action(root, namespace, project_spuid, row: pd.Series, filename_cols, s3_location):
     add_files = ET.SubElement(ET.SubElement(root, "Action"), "AddFiles", target_db="SRA")
     for col in filename_cols:
         if is_empty(row.get(col)):
             continue
-        file_el = ET.SubElement(add_files, "File", file_path=_text(row[col]))
+        cloud_url = s3_cloud_url(*s3_location, row[col])
+        file_el = ET.SubElement(add_files, "File", cloud_url=cloud_url)
         ET.SubElement(file_el, "DataType").text = SRA_FILE_DATA_TYPE
     for col, name in SRA_FILE_ATTRIBUTE_MAP.items():
         value = row.get(col)
@@ -182,6 +234,8 @@ def build_sra_submission_xml(
     config: dict,
     project: dict,
     release_date: date,
+    s3_prefix: str,
+    s3_bucket: str = DEFAULT_S3_BUCKET,
     include_bioproject: bool = True,
 ) -> ET.ElementTree:
     """
@@ -189,6 +243,7 @@ def build_sra_submission_xml(
 
     project holds the BioProject's spuid, title and description. When
     include_bioproject is False the project is only referenced by SPUID.
+    Each SRA file is a <File cloud_url="s3://{s3_bucket}/{s3_prefix}/{filename}">.
     """
     namespace = config["spuid_namespace"]
     root = ET.Element("Submission")
@@ -206,7 +261,9 @@ def build_sra_submission_xml(
         filename_cols = _filename_columns(files_df.columns)
         for _, row in files_df.iterrows():
             if not is_empty(row["library_ID"]):
-                _add_files_action(root, namespace, project["spuid"], row, filename_cols)
+                _add_files_action(
+                    root, namespace, project["spuid"], row, filename_cols, (s3_bucket, s3_prefix)
+                )
 
     tree = ET.ElementTree(root)
     ET.indent(tree)

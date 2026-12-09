@@ -13,7 +13,10 @@ from db2_flattener.flatten.sra_xml import (
     build_sra_submission_xml,
     default_release_date,
     load_sra_submission_config,
+    merge_library_rows,
+    s3_cloud_url,
 )
+from db2_flattener.utils import is_empty
 
 RELEASE = date(2027, 12, 9)
 PROJECT = {"spuid": "mfs-uuid", "title": "Liver CRISPRi screen", "description": "Mouse liver."}
@@ -61,6 +64,7 @@ def build(include_bioproject=True):
         config=config(),
         project=PROJECT,
         release_date=RELEASE,
+        s3_prefix="orders/AN1/fastq",
         include_bioproject=include_bioproject,
     ).getroot()
 
@@ -128,12 +132,12 @@ def test_biosample_package_attributes_and_identifier():
 
 def test_sra_files_attributes_and_refs():
     first = build().findall("Action/AddFiles")[0]
-    assert [f.get("file_path") for f in first.findall("File")] == [
-        "s1_R1.fastq.gz",
-        "s1_R2.fastq.gz",
-        "s1_I10.fastq.gz",
+    assert [f.get("cloud_url") for f in first.findall("File")] == [
+        "s3://submissions-bcp-sra/orders/AN1/fastq/s1_R1.fastq.gz",
+        "s3://submissions-bcp-sra/orders/AN1/fastq/s1_R2.fastq.gz",
+        "s3://submissions-bcp-sra/orders/AN1/fastq/s1_I10.fastq.gz",
     ]
-    assert {f.findtext("DataType") for f in first.findall("File")} == {"generic-data"}
+    assert {f.findtext("DataType") for f in first.findall("File")} == {"sra-run-fastq"}
     attrs = {a.get("name"): a.text for a in first.findall("Attribute")}
     assert attrs == {
         "instrument_model": "Illumina NovaSeq X",
@@ -191,7 +195,13 @@ def test_write_sra_chunked_outputs_writes_xml_per_set(tmp_path):
     real_chunk = flattener._chunk_sra_by_sample_name
     flattener._chunk_sra_by_sample_name = lambda df: real_chunk(df, max_bytes=100)
     files = files_df().assign(file_size=[60, 60])
-    sra_xml = {"config": config(), "project": PROJECT, "release_date": RELEASE}
+    sra_xml = {
+        "config": config(),
+        "project": PROJECT,
+        "release_date": RELEASE,
+        "s3_bucket": "my-bucket",
+        "s3_prefix": "p",
+    }
 
     flattener._write_sra_chunked_outputs(tmp_path, files, biosample_df(), sra_xml=sra_xml)
 
@@ -204,9 +214,117 @@ def test_write_sra_chunked_outputs_writes_xml_per_set(tmp_path):
     ] == ["S1"]
     assert [s.text for s in set2.findall("Action/AddFiles/Identifier/SPUID")] == ["S2_GEX"]
     assert (tmp_path / "sra_submission_set1.xml").read_text().startswith("<?xml")
+    assert set2.find("Action/AddFiles/File").get("cloud_url") == "s3://my-bucket/p/s2_R1.fastq.gz"
 
 
 def test_write_sra_chunked_outputs_skips_xml_by_default(tmp_path):
     flattener = DB2Flattener.__new__(DB2Flattener)
     flattener._write_sra_chunked_outputs(tmp_path, files_df(), biosample_df())
     assert not list(tmp_path.glob("*.xml"))
+
+
+@pytest.mark.parametrize(
+    "bucket, prefix",
+    [
+        ("submissions-bcp-sra", "a/b"),
+        ("s3://submissions-bcp-sra/", "/a/b/"),
+        ("submissions-bcp-sra", " a/b "),
+    ],
+)
+def test_s3_cloud_url_ignores_stray_slashes(bucket, prefix):
+    assert s3_cloud_url(bucket, prefix, "f.fastq.gz") == "s3://submissions-bcp-sra/a/b/f.fastq.gz"
+
+
+def test_flatten_refuses_sra_xml_without_s3_prefix():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    flattener.gatherer = type("G", (), {"gather_complete_library_data": lambda self, u: {"x": 1}})()
+    for check in (
+        "_enforce_no_deleted_objects",
+        "_enforce_unique_geo_file_names",
+        "_validate_genetic_modification_aliases",
+        "_print_audit_category_counts",
+        "_enforce_audit_policy",
+        "_attach_plate_library_id",
+        "_refuse_multiome_libraries",
+        "_refuse_atac_libraries",
+    ):
+        setattr(flattener, check, lambda *a, **k: None)
+    flattener._collect_audit_category_counts = lambda data: {}
+    flattener.create_dataframe = lambda data: (pd.DataFrame({"a": [1]}), None)
+    with pytest.raises(ValueError, match="s3_prefix"):
+        flattener.flatten_matrix_file_set("u", biohub_version="v1", sra_xml=True)
+
+
+def crispr_split_files():
+    """SRA_FILE as built: GEX one row, CRI split into .1/.2 per SequenceFileSet."""
+    return pd.DataFrame(
+        {
+            "sample_name": ["S1", "S1", "S1"],
+            "library_ID": ["S1_GEX", "S1_CRI.1", "S1_CRI.2"],
+            "library_strategy": ["RNA-Seq", "OTHER", "OTHER"],
+            "options": ["", "--ignoreNames", "--ignoreNames"],
+            "filename": ["gex_R1.fastq.gz", "cri1_R1.fastq.gz", "cri2_R1.fastq.gz"],
+            "filename2": ["gex_R2.fastq.gz", "cri1_R2.fastq.gz", "cri2_R2.fastq.gz"],
+            "filename3": ["gex_I1.fastq.gz", None, None],
+            "file_size": [10, 20, 30],
+            "_sequence_file_set_uuids": [["g1", "g2"], ["c1"], ["c2"]],
+            "_sra_library_id": ["S1_GEX", "S1_CRI", "S1_CRI"],
+        }
+    )
+
+
+def test_merge_library_rows_joins_crispr_sets_into_one_library():
+    merged = merge_library_rows(crispr_split_files())
+    assert list(merged["library_ID"]) == ["S1_GEX", "S1_CRI"]
+    cri = merged.iloc[1]
+    assert [cri["filename"], cri["filename2"], cri["filename3"], cri["filename4"]] == [
+        "cri1_R1.fastq.gz",
+        "cri1_R2.fastq.gz",
+        "cri2_R1.fastq.gz",
+        "cri2_R2.fastq.gz",
+    ]
+    gex = merged.iloc[0]
+    assert [gex["filename"], gex["filename2"], gex["filename3"]] == [
+        "gex_R1.fastq.gz",
+        "gex_R2.fastq.gz",
+        "gex_I1.fastq.gz",
+    ]
+    assert is_empty(gex["filename4"])
+
+
+def test_merge_library_rows_leaves_unsplit_frames_alone():
+    files = crispr_split_files().iloc[:2]
+    assert merge_library_rows(files) is files
+    # frames without the hidden key (e.g. built by hand) pass through too
+    assert merge_library_rows(files_df()) is not None
+    assert list(merge_library_rows(files_df())["library_ID"]) == ["S1_GEX", "S2_GEX"]
+
+
+def test_tsv_keeps_crispr_split_but_xml_has_one_run_per_library(tmp_path):
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    sra_xml = {
+        "config": config(),
+        "project": PROJECT,
+        "release_date": RELEASE,
+        "s3_bucket": "b",
+        "s3_prefix": "p",
+    }
+    bio = pd.DataFrame({"sample_name": ["S1"], "*organism": ["Homo sapiens"]})
+    flattener._write_sra_chunked_outputs(tmp_path, crispr_split_files(), bio, sra_xml=sra_xml)
+
+    tsv = pd.read_csv(tmp_path / "sra_file_set1.tsv", sep="\t")
+    assert list(tsv["library_ID"]) == ["S1_GEX", "S1_CRI.1", "S1_CRI.2"]
+    assert "_sra_library_id" not in tsv.columns
+    fileset = pd.read_csv(tmp_path / "sra_sequence_fileset_set1.tsv", sep="\t")
+    assert list(fileset["library_ID"]) == ["S1_GEX", "S1_GEX", "S1_CRI.1", "S1_CRI.2"]
+
+    runs = ET.parse(tmp_path / "sra_submission_set1.xml").getroot().findall("Action/AddFiles")
+    assert [run.findtext("Identifier/SPUID") for run in runs] == ["S1_GEX", "S1_CRI"]
+    assert [a.text for a in runs[1].findall("Attribute[@name='library_name']")] == ["S1_CRI"]
+    assert [f.get("cloud_url") for f in runs[1].findall("File")] == [
+        "s3://b/p/cri1_R1.fastq.gz",
+        "s3://b/p/cri1_R2.fastq.gz",
+        "s3://b/p/cri2_R1.fastq.gz",
+        "s3://b/p/cri2_R2.fastq.gz",
+    ]
+    assert len(runs[0].findall("File")) == 3

@@ -9,7 +9,11 @@
   from the new `sra_submission.yaml` config (override with `--sra-xml-config`),
   and the BioProject title and description come from the MatrixFileSet's
   `submitter_comment` and `description`. `<Hold>` defaults to one year from the
-  run date; `--sra-release-date` sets a different date.
+  run date; `--sra-release-date` sets a different date. SRA files are listed by S3 URL:
+  `s3://{--s3-bucket}/{--s3-prefix}/{filename}`. `--s3-prefix` is required, and
+  the bucket defaults to `submissions-bcp-sra`. Each library is one run in the
+  XML, so a CRISPR library's SequenceFileSets are not split the way
+  `sra_file_set{N}.tsv` splits them.
 
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.

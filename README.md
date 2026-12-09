@@ -87,7 +87,7 @@ python flatten.py -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/o
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/
 python -m db2_flattener -u <matrix-file-set-uuid> -m db2_demo -b 2
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/ --force-only-warning
-db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --sra-release-date 2027-06-30
+db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix orders/AN1/fastq --sra-release-date 2027-06-30
 ```
 
 `--sra-xml` also writes an NCBI submission XML for each SRA set, in the format of
@@ -103,6 +103,14 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --sra-release
   sets point to it by SPUID (the MatrixFileSet uuid).
 - `<Hold release_date>` is one year from the run date. Use `--sra-release-date
   YYYY-MM-DD` (it must be after today) to pick a different date.
+- Each SRA file is listed as `<File cloud_url="s3://{bucket}/{prefix}/{filename}">`
+  with `DataType` `sra-run-fastq`. The filename is the one in `sra_file_setN.tsv`.
+  `--s3-prefix` (the subdirectories the fastq files are in) is required with
+  `--sra-xml`. `--s3-bucket` defaults to `submissions-bcp-sra`.
+- The XML has one run (`AddFiles`) per library. A CRISPR library that
+  `sra_file_setN.tsv` splits into `library_ID.1`, `.2`, … (one row per
+  SequenceFileSet) is a single run there: it uses the unsuffixed `library_ID`
+  and lists every set's files, like a GEX library.
 - The BioSample package is `Human.1.0` for Homo sapiens and
   `Model.organism.animal.1.0` for everything else. Every other non-empty
   biosample column becomes an attribute, with the leading `*` dropped.

@@ -8,10 +8,13 @@ import pandas as pd
 
 from db2_flattener.flatten.biohub_version import next_biohub_version
 from db2_flattener.flatten.sra_xml import (
+    DEFAULT_S3_BUCKET,
+    SRA_LIBRARY_KEY_COL,
     bioproject_from_matrix_file_set,
     build_sra_submission_xml,
     default_release_date,
     load_sra_submission_config,
+    merge_library_rows,
     write_sra_submission_xml,
 )
 from db2_flattener.gather import lattice as DB2lattice
@@ -159,6 +162,8 @@ class DB2Flattener:
         sra_xml: bool = False,
         sra_release_date=None,
         sra_xml_config=None,
+        s3_bucket: str = DEFAULT_S3_BUCKET,
+        s3_prefix: str | None = None,
     ):
         """
         Flatten a MatrixFileSet into library-indexed data and save CSVs under
@@ -179,7 +184,8 @@ class DB2Flattener:
         sra_xml also writes SRA/sra_submission_set{N}.xml beside each SRA set.
         Its <Hold> is sra_release_date (a date), else one year from today, and
         its submitter comes from sra_xml_config (default: the packaged
-        sra_submission.yaml).
+        sra_submission.yaml). Its files are s3://{s3_bucket}/{s3_prefix}/{filename};
+        s3_prefix is required with sra_xml.
         """
         if biohub_version is not None and biohub_versions is not None:
             raise ValueError("provide only one of biohub_version or biohub_versions")
@@ -228,7 +234,13 @@ class DB2Flattener:
         # Fail before creating output dirs when the SRA XML can't be built.
         sra_xml_context = None
         if sra_xml:
+            if is_empty(s3_prefix) or not str(s3_prefix).strip("/ "):
+                raise ValueError(
+                    "sra_xml needs s3_prefix: the S3 prefix the fastq files live under"
+                )
             sra_xml_context = {
+                "s3_bucket": s3_bucket,
+                "s3_prefix": s3_prefix,
                 "config": load_sra_submission_config(sra_xml_config),
                 "project": bioproject_from_matrix_file_set(complete_data.get("matrix_file_set")),
                 "release_date": sra_release_date or default_release_date(),
@@ -1821,15 +1833,14 @@ class DB2Flattener:
         Write sra_file_setN.tsv / sra_biosample_setN.tsv / sra_sequence_fileset_setN.tsv
         under ≤4.8 TB sample_name packs.
 
-        sra_xml (config, project and release_date) also writes
+        sra_xml (config, project, release_date, s3_bucket, s3_prefix) also writes
         sra_submission_setN.xml from the same two frames. Set 1 creates the
         BioProject; later sets reference it.
         """
         chunks = self._chunk_sra_by_sample_name(sra_files_df)
         for set_n, file_chunk in enumerate(chunks, start=1):
-            write_files = file_chunk.drop(
-                columns=["file_size", "_sequence_file_set_uuids"], errors="ignore"
-            )
+            helper_cols = ["file_size", "_sequence_file_set_uuids", SRA_LIBRARY_KEY_COL]
+            write_files = file_chunk.drop(columns=helper_cols, errors="ignore")
             write_files = self._drop_empty_sra_filename_columns(write_files)
             sample_names = set()
             if "sample_name" in write_files.columns:
@@ -1876,12 +1887,18 @@ class DB2Flattener:
             if sra_xml is not None:
                 xml_output = sra_dir / f"sra_submission_set{set_n}.xml"
                 print(f"Saving SRA submission XML to {xml_output}...")
+                # One run per library: CRISPR SequenceFileSet rows merge back together
+                xml_files = merge_library_rows(file_chunk).drop(
+                    columns=helper_cols, errors="ignore"
+                )
                 tree = build_sra_submission_xml(
                     bio_chunk,
-                    write_files,
+                    sanitize_tabular_dataframe(xml_files),
                     config=sra_xml["config"],
                     project=sra_xml["project"],
                     release_date=sra_xml["release_date"],
+                    s3_bucket=sra_xml["s3_bucket"],
+                    s3_prefix=sra_xml["s3_prefix"],
                     include_bioproject=set_n == 1,
                 )
                 write_sra_submission_xml(tree, xml_output)
@@ -2145,6 +2162,9 @@ class DB2Flattener:
         if filename_source and filename_source in sra_df.columns:
             ordered.append(filename_source)
         sra_df = sra_df[ordered]
+        # Unsuffixed library_ID, kept through the CRISPR per-SequenceFileSet split
+        # so the SRA XML can put a library's sets back into one run
+        sra_df[SRA_LIBRARY_KEY_COL] = sra_df["library_ID"]
         sra_df = self._apply_sra_filenames(
             sra_df,
             sequence_file_set_df=sequence_file_set_df,
@@ -2178,6 +2198,7 @@ class DB2Flattener:
             )
         else:
             sra_df["_sequence_file_set_uuids"] = [[] for _ in range(len(sra_df))]
+        sra_df[SRA_LIBRARY_KEY_COL] = sra_df.pop(SRA_LIBRARY_KEY_COL)
         return sra_df.reset_index(drop=True)
 
     @staticmethod
