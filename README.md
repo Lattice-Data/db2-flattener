@@ -87,7 +87,25 @@ python flatten.py -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/o
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/
 python -m db2_flattener -u <matrix-file-set-uuid> -m db2_demo -b 2
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/ --force-only-warning
+db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --sra-release-date 2027-06-30
 ```
+
+`--sra-xml` also writes an NCBI submission XML for each SRA set, in the format of
+[NCBI's BioProject + BioSample + SRA sample](https://github.com/ncbi/submission-schema/blob/master/sra/samples/sra.submission.bs.bp.run.xml):
+
+- `<Description>` (organization name, contact email, first and last name) and
+  the `spuid_namespace` come from
+  [`sra_submission.yaml`](src/db2_flattener/schema/data/sra_submission.yaml).
+  Pass `--sra-xml-config PATH` to use a different file.
+- The BioProject title is the MatrixFileSet's `submitter_comment`, and its
+  description is the MatrixFileSet's `description`. The run stops before
+  writing any output if either is empty. Set 1 creates the BioProject, and later
+  sets point to it by SPUID (the MatrixFileSet uuid).
+- `<Hold release_date>` is one year from the run date. Use `--sra-release-date
+  YYYY-MM-DD` (it must be after today) to pick a different date.
+- The BioSample package is `Human.1.0` for Homo sapiens and
+  `Model.organism.animal.1.0` for everything else. Every other non-empty
+  biosample column becomes an attribute, with the leading `*` dropped.
 
 Layout:
 
@@ -103,6 +121,7 @@ Layout:
     sra_biosample_setN.tsv               # paired with sra_file_setN; ≤4.8 TB per set
     sra_file_setN.tsv                    # sample_name groups packed under 4.8 TB
     sra_sequence_fileset_setN.tsv        # library_ID, sequence_file_set_uuid; one row per set
+    sra_submission_setN.xml              # only with --sra-xml; BioProject (set 1) + BioSample + SRA files
   BIOHUB/
     samples_template_setN_v#.csv         # one per GeneticModification; set1 when none; own v#
     guide_template_setN_v#.csv           # matching guide TabularFile; omitted when empty/missing; own v#

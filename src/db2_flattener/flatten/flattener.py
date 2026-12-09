@@ -7,6 +7,13 @@ import numpy as np
 import pandas as pd
 
 from db2_flattener.flatten.biohub_version import next_biohub_version
+from db2_flattener.flatten.sra_xml import (
+    bioproject_from_matrix_file_set,
+    build_sra_submission_xml,
+    default_release_date,
+    load_sra_submission_config,
+    write_sra_submission_xml,
+)
 from db2_flattener.gather import lattice as DB2lattice
 from db2_flattener.gather.gatherer import DB2Gatherer
 from db2_flattener.schema.constants import (
@@ -149,6 +156,9 @@ class DB2Flattener:
         biohub_versions: dict[tuple[str, int], int] | None = None,
         biohub_version: str | None = None,
         audit_mode: str = "strict",
+        sra_xml: bool = False,
+        sra_release_date=None,
+        sra_xml_config=None,
     ):
         """
         Flatten a MatrixFileSet into library-indexed data and save CSVs under
@@ -165,6 +175,11 @@ class DB2Flattener:
 
         audit_mode controls whether ERROR/WARNING audits stop the run:
         ``strict`` (default), ``warnings_ok``, or ``all_ok``.
+
+        sra_xml also writes SRA/sra_submission_set{N}.xml beside each SRA set.
+        Its <Hold> is sra_release_date (a date), else one year from today, and
+        its submitter comes from sra_xml_config (default: the packaged
+        sra_submission.yaml).
         """
         if biohub_version is not None and biohub_versions is not None:
             raise ValueError("provide only one of biohub_version or biohub_versions")
@@ -209,6 +224,15 @@ class DB2Flattener:
             biohub_samples = sample_df.copy()
             sample_df = self._attach_plate_library_id(main_df, sample_df)
             sample_df = self.create_samples_dataframe(sample_df)
+
+        # Fail before creating output dirs when the SRA XML can't be built.
+        sra_xml_context = None
+        if sra_xml:
+            sra_xml_context = {
+                "config": load_sra_submission_config(sra_xml_config),
+                "project": bioproject_from_matrix_file_set(complete_data.get("matrix_file_set")),
+                "release_date": sra_release_date or default_release_date(),
+            }
 
         # Fail before creating output dirs on libraries the GEO sheet can't represent.
         self._refuse_multiome_libraries(main_df)
@@ -277,7 +301,9 @@ class DB2Flattener:
         sra_files_df = self.create_sra_files_dataframe(
             main_df, sequence_file_set_df=sequence_file_set_df, library_ids=library_ids
         )
-        self._write_sra_chunked_outputs(sra_dir, sra_files_df, sra_biosample_df)
+        self._write_sra_chunked_outputs(
+            sra_dir, sra_files_df, sra_biosample_df, sra_xml=sra_xml_context
+        )
 
         # Save sample DataFrame if it exists
         if sample_df is not None and not sample_df.empty:
@@ -1790,10 +1816,14 @@ class DB2Flattener:
             )
         return pd.DataFrame(rows, columns=columns).drop_duplicates().reset_index(drop=True)
 
-    def _write_sra_chunked_outputs(self, sra_dir, sra_files_df, sra_biosample_df):
+    def _write_sra_chunked_outputs(self, sra_dir, sra_files_df, sra_biosample_df, sra_xml=None):
         """
         Write sra_file_setN.tsv / sra_biosample_setN.tsv / sra_sequence_fileset_setN.tsv
         under ≤4.8 TB sample_name packs.
+
+        sra_xml (config, project and release_date) also writes
+        sra_submission_setN.xml from the same two frames. Set 1 creates the
+        BioProject; later sets reference it.
         """
         chunks = self._chunk_sra_by_sample_name(sra_files_df)
         for set_n, file_chunk in enumerate(chunks, start=1):
@@ -1842,6 +1872,20 @@ class DB2Flattener:
             fileset_chunk.to_csv(fileset_output, index=False, sep="\t", quoting=csv.QUOTE_NONE)
             print(f"✅ SRA sequence file set TSV file created: {fileset_output}")
             print(f"   Rows: {len(fileset_chunk)}")
+
+            if sra_xml is not None:
+                xml_output = sra_dir / f"sra_submission_set{set_n}.xml"
+                print(f"Saving SRA submission XML to {xml_output}...")
+                tree = build_sra_submission_xml(
+                    bio_chunk,
+                    write_files,
+                    config=sra_xml["config"],
+                    project=sra_xml["project"],
+                    release_date=sra_xml["release_date"],
+                    include_bioproject=set_n == 1,
+                )
+                write_sra_submission_xml(tree, xml_output)
+                print(f"✅ SRA submission XML file created: {xml_output}")
 
     @classmethod
     def _chunk_sra_by_sample_name(

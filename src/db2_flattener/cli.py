@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from datetime import date
 
 from db2_flattener import __version__
 from db2_flattener.flatten.biohub_version import (
@@ -12,6 +13,17 @@ from db2_flattener.flatten.flattener import DB2Flattener
 from db2_flattener.gather.lattice import Connection
 from db2_flattener.schema.constants import Configs
 from db2_flattener.schema.generate import load_and_return_constant_dicts
+
+
+def parse_release_date(value: str) -> date:
+    """argparse type for --sra-release-date: an ISO date after today."""
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a YYYY-MM-DD date") from None
+    if parsed <= date.today():
+        raise argparse.ArgumentTypeError(f"{value} is not after today")
+    return parsed
 
 
 def main() -> None:
@@ -64,7 +76,28 @@ def main() -> None:
         help="Continue flattening when only WARNING audits are present; "
         "still stop on ERROR audits.",
     )
+    parser.add_argument(
+        "--sra-xml",
+        action="store_true",
+        help="Also write SRA/sra_submission_set{N}.xml (BioProject + BioSample + "
+        "SRA files) beside the SRA TSVs. The BioProject title and description "
+        "are the MatrixFileSet's submitter_comment and description.",
+    )
+    parser.add_argument(
+        "--sra-release-date",
+        type=parse_release_date,
+        help="Release date (YYYY-MM-DD, after today) for the SRA XML <Hold>. "
+        "Default: one year from today. Requires --sra-xml.",
+    )
+    parser.add_argument(
+        "--sra-xml-config",
+        help="YAML with the SRA XML submitter (organization name, contact, "
+        "first, last) and spuid_namespace. Default: the packaged "
+        "sra_submission.yaml. Requires --sra-xml.",
+    )
     args = parser.parse_args()
+    if not args.sra_xml and (args.sra_release_date or args.sra_xml_config):
+        parser.error("--sra-release-date and --sra-xml-config require --sra-xml")
     print(f"{parser.prog} {__version__}")
 
     try:
@@ -103,6 +136,9 @@ def main() -> None:
             biohub_versions=biohub_versions,
             biohub_version=biohub_version,
             audit_mode=audit_mode,
+            sra_xml=args.sra_xml,
+            sra_release_date=args.sra_release_date,
+            sra_xml_config=args.sra_xml_config,
         )
 
         if output_dir:

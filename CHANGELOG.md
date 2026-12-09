@@ -4,6 +4,13 @@
 
 ### Changes
 
+- New `--sra-xml` flag also writes `SRA/sra_submission_set{N}.xml`, an NCBI
+  BioProject + BioSample + SRA submission for each SRA set. The submitter comes
+  from the new `sra_submission.yaml` config (override with `--sra-xml-config`),
+  and the BioProject title and description come from the MatrixFileSet's
+  `submitter_comment` and `description`. `<Hold>` defaults to one year from the
+  run date; `--sra-release-date` sets a different date.
+
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.
 - BIOHUB samples templates gain a `source` column with Source titles from

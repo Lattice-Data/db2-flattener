@@ -48,6 +48,7 @@ packages = ["src/db2_flattener"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/db2_flattener/schema/data/constants.yaml" = "db2_flattener/schema/data/constants.yaml"
+"src/db2_flattener/schema/data/sra_submission.yaml" = "db2_flattener/schema/data/sra_submission.yaml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
