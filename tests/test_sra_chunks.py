@@ -82,17 +82,17 @@ def test_write_sra_chunked_outputs_pairs_biosample(tmp_path, monkeypatch):
     )
     flattener._write_sra_chunked_outputs(sra_dir, sra_files, biosample)
 
-    assert (sra_dir / "sra_file_set1.tsv").is_file()
-    assert (sra_dir / "sra_biosample_set1.tsv").is_file()
-    assert (sra_dir / "sra_file_set2.tsv").is_file()
-    assert (sra_dir / "sra_biosample_set2.tsv").is_file()
-    assert (sra_dir / "sra_sequence_fileset_set1.tsv").is_file()
-    assert (sra_dir / "sra_sequence_fileset_set2.tsv").is_file()
+    assert (sra_dir / "set1" / "sra_file_set1.tsv").is_file()
+    assert (sra_dir / "set1" / "sra_biosample_set1.tsv").is_file()
+    assert (sra_dir / "set2" / "sra_file_set2.tsv").is_file()
+    assert (sra_dir / "set2" / "sra_biosample_set2.tsv").is_file()
+    assert (sra_dir / "set1" / "sra_sequence_fileset_set1.tsv").is_file()
+    assert (sra_dir / "set2" / "sra_sequence_fileset_set2.tsv").is_file()
 
-    set1_files = pd.read_csv(sra_dir / "sra_file_set1.tsv", sep="\t")
-    set1_bio = pd.read_csv(sra_dir / "sra_biosample_set1.tsv", sep="\t")
-    set2_files = pd.read_csv(sra_dir / "sra_file_set2.tsv", sep="\t")
-    set2_bio = pd.read_csv(sra_dir / "sra_biosample_set2.tsv", sep="\t")
+    set1_files = pd.read_csv(sra_dir / "set1" / "sra_file_set1.tsv", sep="\t")
+    set1_bio = pd.read_csv(sra_dir / "set1" / "sra_biosample_set1.tsv", sep="\t")
+    set2_files = pd.read_csv(sra_dir / "set2" / "sra_file_set2.tsv", sep="\t")
+    set2_bio = pd.read_csv(sra_dir / "set2" / "sra_biosample_set2.tsv", sep="\t")
 
     assert "file_size" not in set1_files.columns
     assert list(set1_files["sample_name"]) == ["A", "A"]
@@ -118,7 +118,7 @@ def test_write_sra_drops_empty_filename_columns(tmp_path):
     biosample = pd.DataFrame({"sample_name": ["A", "B"]})
     flattener._write_sra_chunked_outputs(sra_dir, sra_files, biosample)
 
-    written = pd.read_csv(sra_dir / "sra_file_set1.tsv", sep="\t")
+    written = pd.read_csv(sra_dir / "set1" / "sra_file_set1.tsv", sep="\t")
     assert "filename" in written.columns
     assert "filename2" not in written.columns
     assert "filename3" not in written.columns
@@ -332,13 +332,13 @@ def test_write_sra_sequence_fileset_per_chunk(tmp_path):
     biosample = pd.DataFrame({"sample_name": ["A", "B"]})
     flattener._write_sra_chunked_outputs(sra_dir, sra_files, biosample)
 
-    set1 = pd.read_csv(sra_dir / "sra_sequence_fileset_set1.tsv", sep="\t")
-    set2 = pd.read_csv(sra_dir / "sra_sequence_fileset_set2.tsv", sep="\t")
+    set1 = pd.read_csv(sra_dir / "set1" / "sra_sequence_fileset_set1.tsv", sep="\t")
+    set2 = pd.read_csv(sra_dir / "set2" / "sra_sequence_fileset_set2.tsv", sep="\t")
     assert set1.values.tolist() == [["A_GEX", "u1"], ["A_GEX", "u2"], ["A_CRI.1", "u3"]]
     assert set2.values.tolist() == [["B_GEX", "u4"]]
 
     for n in (1, 2):
-        files = pd.read_csv(sra_dir / f"sra_file_set{n}.tsv", sep="\t")
+        files = pd.read_csv(sra_dir / f"set{n}" / f"sra_file_set{n}.tsv", sep="\t")
         assert "_sequence_file_set_uuids" not in files.columns
         assert "sequence_file_set_uuid" not in files.columns
 
@@ -413,7 +413,7 @@ def test_sequence_fileset_sheet_from_gathered_data_to_tsv(tmp_path):
         sra_dir, sra_files, pd.DataFrame({"sample_name": ["LIB_A"]})
     )
 
-    fileset = pd.read_csv(sra_dir / "sra_sequence_fileset_set1.tsv", sep="\t")
+    fileset = pd.read_csv(sra_dir / "set1" / "sra_sequence_fileset_set1.tsv", sep="\t")
     assert list(fileset.columns) == ["library_ID", "sequence_file_set_uuid"]
     assert sorted(fileset.values.tolist()) == [
         ["LIB_A_CRI.1", "cri-set-a"],
@@ -421,9 +421,9 @@ def test_sequence_fileset_sheet_from_gathered_data_to_tsv(tmp_path):
         ["LIB_A_GEX", "gex-set-a"],
         ["LIB_A_GEX", "gex-set-b"],
     ]
-    files = pd.read_csv(sra_dir / "sra_file_set1.tsv", sep="\t")
+    files = pd.read_csv(sra_dir / "set1" / "sra_file_set1.tsv", sep="\t")
     assert set(fileset["library_ID"]) == set(files["library_ID"])
-    assert not (sra_dir / "sra_sequence_fileset_set2.tsv").exists()
+    assert not (sra_dir / "set2" / "sra_sequence_fileset_set2.tsv").exists()
 
 
 def _slot_check_data(sequence_files, file_set):
@@ -579,8 +579,8 @@ def test_write_sra_tsv_sanitizes_tabs_and_newlines(tmp_path):
     )
     flattener._write_sra_chunked_outputs(sra_dir, sra_files, biosample)
 
-    file_path = sra_dir / "sra_file_set1.tsv"
-    bio_path = sra_dir / "sra_biosample_set1.tsv"
+    file_path = sra_dir / "set1" / "sra_file_set1.tsv"
+    bio_path = sra_dir / "set1" / "sra_biosample_set1.tsv"
 
     # No quoting survives, so a naive tab-split parser reads the same columns.
     for path, expected_cols in ((file_path, 3), (bio_path, 2)):
@@ -627,8 +627,8 @@ def test_write_sra_tsv_keeps_quote_chars_and_list_cells_unquoted(tmp_path):
     )
     flattener._write_sra_chunked_outputs(sra_dir, sra_files, biosample)
 
-    file_lines = (sra_dir / "sra_file_set1.tsv").read_text().splitlines()
-    bio_lines = (sra_dir / "sra_biosample_set1.tsv").read_text().splitlines()
+    file_lines = (sra_dir / "set1" / "sra_file_set1.tsv").read_text().splitlines()
+    bio_lines = (sra_dir / "set1" / "sra_biosample_set1.tsv").read_text().splitlines()
 
     # Naive tab-split, the way the NCBI templates read the sheet.
     file_rows = [line.split("\t") for line in file_lines]

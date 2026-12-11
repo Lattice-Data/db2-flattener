@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from db2_flattener import __version__, cli
@@ -14,13 +16,31 @@ class FakeFlattener:
     last_biohub_versions = None
     last_biohub_version = None
     last_audit_mode = None
+    last_sra_xml = None
 
     def __init__(self, connection, configs):
         pass
 
     def flatten_matrix_file_set(
-        self, uuid, *, biohub_versions=None, biohub_version=None, audit_mode="strict"
+        self,
+        uuid,
+        *,
+        biohub_versions=None,
+        biohub_version=None,
+        audit_mode="strict",
+        sra_xml=False,
+        sra_release_date=None,
+        sra_xml_config=None,
+        s3_bucket=None,
+        s3_prefix=None,
     ):
+        FakeFlattener.last_sra_xml = (
+            sra_xml,
+            sra_release_date,
+            sra_xml_config,
+            s3_bucket,
+            s3_prefix,
+        )
         FakeFlattener.last_biohub_versions = biohub_versions
         FakeFlattener.last_biohub_version = biohub_version
         FakeFlattener.last_audit_mode = audit_mode
@@ -188,3 +208,104 @@ def test_cli_exception_exits_1(monkeypatch, capsys):
         cli.main()
     assert exc.value.code == 1
     assert "Error: boom" in capsys.readouterr().out
+
+
+def test_cli_sra_xml_off_by_default(monkeypatch):
+    _stub_cli(monkeypatch)
+    cli.main()
+    assert FakeFlattener.last_sra_xml == (False, None, None, "submissions-bcp-sra", None)
+
+
+def test_cli_sra_xml_passes_release_date_and_config(monkeypatch):
+    _stub_cli(
+        monkeypatch,
+        argv=[
+            "db2-flattener",
+            "-u",
+            "abc-uuid",
+            "-s",
+            ORDER,
+            "--sra-xml",
+            "--sra-release-date",
+            "2099-01-31",
+            "--sra-xml-config",
+            "sra.yaml",
+            "--s3-bucket",
+            "my-bucket",
+            "--s3-prefix",
+            "orders/AN1/fastq",
+        ],
+    )
+    cli.main()
+    assert FakeFlattener.last_sra_xml == (
+        True,
+        date(2099, 1, 31),
+        "sra.yaml",
+        "my-bucket",
+        "orders/AN1/fastq",
+    )
+
+
+@pytest.mark.parametrize("value", ["2099-13-01", "not-a-date", "2000-01-01"])
+def test_cli_rejects_bad_or_past_release_date(monkeypatch, value):
+    _stub_cli(
+        monkeypatch,
+        argv=[
+            "db2-flattener",
+            "-u",
+            "abc-uuid",
+            "-s",
+            ORDER,
+            "--sra-xml",
+            "--s3-prefix",
+            "orders/AN1",
+            "--sra-release-date",
+            value,
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+
+
+def test_cli_release_date_requires_sra_xml(monkeypatch):
+    _stub_cli(
+        monkeypatch,
+        argv=["db2-flattener", "-u", "abc-uuid", "-s", ORDER, "--sra-release-date", "2099-01-31"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+
+
+def test_cli_sra_xml_defaults_bucket(monkeypatch):
+    _stub_cli(
+        monkeypatch,
+        argv=["db2-flattener", "-u", "abc-uuid", "-s", ORDER, "--sra-xml", "--s3-prefix", "p"],
+    )
+    cli.main()
+    assert FakeFlattener.last_sra_xml[3:] == ("submissions-bcp-sra", "p")
+
+
+@pytest.mark.parametrize("extra", [[], ["--s3-prefix", ""], ["--s3-prefix", "/"]])
+def test_cli_sra_xml_requires_s3_prefix(monkeypatch, capsys, extra):
+    _stub_cli(
+        monkeypatch,
+        argv=["db2-flattener", "-u", "abc-uuid", "-s", ORDER, "--sra-xml", *extra],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "--sra-xml requires --s3-prefix" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--s3-bucket", "--s3-prefix"])
+def test_cli_s3_flags_require_sra_xml(monkeypatch, capsys, flag):
+    _stub_cli(
+        monkeypatch,
+        argv=["db2-flattener", "-u", "abc-uuid", "-s", ORDER, flag, "x"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert f"{flag} require --sra-xml" in capsys.readouterr().err

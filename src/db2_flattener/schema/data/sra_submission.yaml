@@ -1,0 +1,16 @@
+# Submitter details for the SRA submission XML (SRA/set{N}/submission.xml).
+# Fills <Submission><Description>. Override with --sra-xml-config PATH.
+organization:
+  name: Lattice, Department of Biomedical Data Science, Stanford University
+  contact: lattice-ncbi@stanford.edu
+  first: Lattice
+  last: Info
+
+# spuid_namespace on every SPUID in the XML (BioProject, BioSamples, SRA runs).
+spuid_namespace: Lattice
+
+# <ProjectTypeSubmission sample_scope> and <IntendedDataTypeSet><DataType>
+# on the BioProject.
+bioproject:
+  sample_scope: eMultiisolate
+  data_type: transcriptome or gene expression
