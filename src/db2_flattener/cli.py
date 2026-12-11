@@ -80,8 +80,8 @@ def main() -> None:
     parser.add_argument(
         "--sra-xml",
         action="store_true",
-        help="Also write SRA/sra_submission_set{N}.xml (BioProject + BioSample + "
-        "SRA files) beside the SRA TSVs. The BioProject title and description "
+        help="Also write SRA/set{N}/submission.xml (BioProject + BioSample + "
+        "SRA files) for each SRA set. The BioProject title and description "
         "are the MatrixFileSet's submitter_comment and description.",
     )
     parser.add_argument(

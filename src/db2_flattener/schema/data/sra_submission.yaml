@@ -1,4 +1,4 @@
-# Submitter details for the SRA submission XML (SRA/sra_submission_set{N}.xml).
+# Submitter details for the SRA submission XML (SRA/set{N}/submission.xml).
 # Fills <Submission><Description>. Override with --sra-xml-config PATH.
 organization:
   name: Lattice, Department of Biomedical Data Science, Stanford University

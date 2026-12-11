@@ -14,7 +14,7 @@ from db2_flattener.flatten.sra_xml import (
     build_sra_submission_xml,
     default_release_date,
     load_sra_submission_config,
-    merge_library_rows,
+    split_sequence_file_set_rows,
     write_sra_submission_xml,
 )
 from db2_flattener.gather import lattice as DB2lattice
@@ -181,7 +181,7 @@ class DB2Flattener:
         audit_mode controls whether ERROR/WARNING audits stop the run:
         ``strict`` (default), ``warnings_ok``, or ``all_ok``.
 
-        sra_xml also writes SRA/sra_submission_set{N}.xml beside each SRA set.
+        sra_xml also writes SRA/set{N}/submission.xml for each SRA set.
         Its <Hold> is sra_release_date (a date), else one year from today, and
         its submitter comes from sra_xml_config (default: the packaged
         sra_submission.yaml). Its files are s3://{s3_bucket}/{s3_prefix}/{filename};
@@ -244,6 +244,7 @@ class DB2Flattener:
                 "config": load_sra_submission_config(sra_xml_config),
                 "project": bioproject_from_matrix_file_set(complete_data.get("matrix_file_set")),
                 "release_date": sra_release_date or default_release_date(),
+                "biosample_spuids": self._biosample_spuids(main_df),
             }
 
         # Fail before creating output dirs on libraries the GEO sheet can't represent.
@@ -310,6 +311,8 @@ class DB2Flattener:
         library_ids = self._library_ids(main_df)
         sra_biosample_df = self.create_sra_biosample_dataframe(main_df, library_ids=library_ids)
         sequence_file_set_df = self.create_sequence_file_set_dataframe(complete_data)
+        if sra_xml_context is not None:
+            sra_xml_context["sequence_file_sets"] = sequence_file_set_df
         sra_files_df = self.create_sra_files_dataframe(
             main_df, sequence_file_set_df=sequence_file_set_df, library_ids=library_ids
         )
@@ -1830,11 +1833,13 @@ class DB2Flattener:
 
     def _write_sra_chunked_outputs(self, sra_dir, sra_files_df, sra_biosample_df, sra_xml=None):
         """
-        Write sra_file_setN.tsv / sra_biosample_setN.tsv / sra_sequence_fileset_setN.tsv
+        Write setN/sra_file_setN.tsv, setN/sra_biosample_setN.tsv and
+        setN/sra_sequence_fileset_setN.tsv
         under ≤4.8 TB sample_name packs.
 
-        sra_xml (config, project, release_date, s3_bucket, s3_prefix) also writes
-        sra_submission_setN.xml from the same two frames. Set 1 creates the
+        sra_xml (config, project, release_date, s3_bucket, s3_prefix,
+        biosample_spuids, sequence_file_sets) also writes setN/submission.xml from
+        the same two frames, one run per SequenceFileSet. Set 1 creates the
         BioProject; later sets reference it.
         """
         chunks = self._chunk_sra_by_sample_name(sra_files_df)
@@ -1864,8 +1869,11 @@ class DB2Flattener:
             write_files = sanitize_tabular_dataframe(write_files)
             bio_chunk = sanitize_tabular_dataframe(bio_chunk)
 
-            file_output = sra_dir / f"sra_file_set{set_n}.tsv"
-            bio_output = sra_dir / f"sra_biosample_set{set_n}.tsv"
+            # Everything for one set in one folder, ready to upload together
+            set_dir = sra_dir / f"set{set_n}"
+            set_dir.mkdir(parents=True, exist_ok=True)
+            file_output = set_dir / f"sra_file_set{set_n}.tsv"
+            bio_output = set_dir / f"sra_biosample_set{set_n}.tsv"
             print(f"Saving SRA file DataFrame to {file_output}...")
             write_files.to_csv(file_output, index=False, sep="\t", quoting=csv.QUOTE_NONE)
             print(f"✅ SRA file TSV file created: {file_output}")
@@ -1878,19 +1886,20 @@ class DB2Flattener:
             print(f"   Columns: {len(bio_chunk.columns)}")
 
             fileset_chunk = sanitize_tabular_dataframe(self._sra_sequence_file_set_rows(file_chunk))
-            fileset_output = sra_dir / f"sra_sequence_fileset_set{set_n}.tsv"
+            fileset_output = set_dir / f"sra_sequence_fileset_set{set_n}.tsv"
             print(f"Saving SRA sequence file set DataFrame to {fileset_output}...")
             fileset_chunk.to_csv(fileset_output, index=False, sep="\t", quoting=csv.QUOTE_NONE)
             print(f"✅ SRA sequence file set TSV file created: {fileset_output}")
             print(f"   Rows: {len(fileset_chunk)}")
 
             if sra_xml is not None:
-                xml_output = sra_dir / f"sra_submission_set{set_n}.xml"
+                # NCBI expects the file named submission.xml, one per upload folder
+                xml_output = set_dir / "submission.xml"
                 print(f"Saving SRA submission XML to {xml_output}...")
-                # One run per library: CRISPR SequenceFileSet rows merge back together
-                xml_files = merge_library_rows(file_chunk).drop(
-                    columns=helper_cols, errors="ignore"
-                )
+                # One run per SequenceFileSet, listing that set's own files
+                xml_files = split_sequence_file_set_rows(
+                    file_chunk, sra_xml["sequence_file_sets"]
+                ).drop(columns=helper_cols, errors="ignore")
                 tree = build_sra_submission_xml(
                     bio_chunk,
                     sanitize_tabular_dataframe(xml_files),
@@ -1899,6 +1908,7 @@ class DB2Flattener:
                     release_date=sra_xml["release_date"],
                     s3_bucket=sra_xml["s3_bucket"],
                     s3_prefix=sra_xml["s3_prefix"],
+                    biosample_spuids=sra_xml["biosample_spuids"],
                     include_bioproject=set_n == 1,
                 )
                 write_sra_submission_xml(tree, xml_output)
@@ -3928,6 +3938,61 @@ class DB2Flattener:
         lines.extend(f"  {group}" for group in sorted(found))
         print("\n".join(lines))
         raise ValueError("Refusing to flatten: ATAC libraries are not supported")
+
+    def _biosample_spuids(self, main_df) -> dict[str, str]:
+        """
+        {CRO group identifier: BioSample SPUID} for the SRA XML.
+
+        The SPUID is the uuid of the group's GEX library, or of its ATAC library
+        when the group has no GEX: CRO group names are not unique across orders,
+        uuids are. Raises, naming the groups, when a group has more than one
+        such library or none, since its BioSample would have no single SPUID.
+        """
+        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
+        if groups is None:
+            return {}
+        uuids = self._coalesce_columns(
+            main_df, [f"{kind}_based_libraries_uuid" for kind in ("droplet", "plate")]
+        )
+        feature_types = self._coalesce_columns(
+            main_df, [f"{kind}_based_libraries_feature_types" for kind in ("droplet", "plate")]
+        )
+
+        # {group: (gex library uuids, atac library uuids)}
+        by_group: dict[str, tuple[set[str], set[str]]] = {}
+        for idx, group in groups.items():
+            if is_empty(group):
+                continue
+            gex, atac = by_group.setdefault(str(group), (set(), set()))
+            uuid = None if uuids is None else uuids.at[idx]
+            if is_empty(uuid):
+                continue
+            if self._row_is_gex(main_df.loc[idx]):
+                gex.add(str(uuid))
+            elif feature_types is not None and any(
+                "ATAC" in str(item) for item in to_items(feature_types.at[idx])
+            ):
+                atac.add(str(uuid))
+
+        spuids, problems = {}, []
+        for group, (gex, atac) in sorted(by_group.items()):
+            candidates, kind = (gex, "GEX") if gex else (atac, "ATAC")
+            if len(candidates) == 1:
+                spuids[group] = next(iter(candidates))
+            elif candidates:
+                problems.append(f"  {group}: {len(candidates)} {kind} libraries")
+            else:
+                problems.append(f"  {group}: no GEX or ATAC library uuid")
+        if problems:
+            print(
+                "====WARNING==== SRA XML needs one GEX (or ATAC) library per group "
+                "for its BioSample SPUID:\n" + "\n".join(problems)
+            )
+            raise ValueError(
+                f"SRA XML: {len(problems)} library group(s) have no single GEX or ATAC "
+                "library uuid for the BioSample SPUID"
+            )
+        return spuids
 
     @staticmethod
     def _is_controlled_term_field(field_name, references):

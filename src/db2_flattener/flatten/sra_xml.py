@@ -47,6 +47,8 @@ DEFAULT_S3_BUCKET = "submissions-bcp-sra"
 FILENAME_COL_RE = re.compile(r"^filename(\d*)$")
 # Hidden SRA_FILE column: the library_ID before CRISPR's .1, .2, … per-set suffix
 SRA_LIBRARY_KEY_COL = "_sra_library_id"
+# Column split_sequence_file_set_rows adds: the run's SequenceFileSet uuid, its SPUID
+SRA_SEQUENCE_FILE_SET_UUID_COL = "_sequence_file_set_uuid"
 
 
 def load_sra_submission_config(path=None) -> dict:
@@ -111,40 +113,58 @@ def _filename_col(n: int) -> str:
     return "filename" if n == 1 else f"filename{n}"
 
 
-def merge_library_rows(files_df: pd.DataFrame) -> pd.DataFrame:
+def split_sequence_file_set_rows(
+    files_df: pd.DataFrame, sequence_file_set_df: pd.DataFrame
+) -> pd.DataFrame:
     """
-    One row per library: rows sharing SRA_LIBRARY_KEY_COL (a CRISPR library split
-    into one row per SequenceFileSet) become one row. That row keeps the first
-    row's other values, takes back the unsuffixed library_ID, and lists every
-    row's files in order as filename, filename2, …. Other rows pass through as
-    they are.
+    One row per SequenceFileSet, for one SRA run each.
+
+    Each SRA_FILE row lists its sets in _sequence_file_set_uuids: a GEX library
+    row may hold several, a CRISPR row (already split per set) one. Every set
+    becomes its own row with the library row's other values, the set's own files
+    from sequence_file_set_df as filename, filename2, …, its uuid in
+    SRA_SEQUENCE_FILE_SET_UUID_COL, and the unsuffixed library_ID when
+    SRA_LIBRARY_KEY_COL is present. A set listed by two rows is kept once.
+    Raises, naming the libraries, when a row has no set or a set has no files,
+    since that run would have no SPUID or nothing to upload.
     """
-    if files_df is None or files_df.empty or SRA_LIBRARY_KEY_COL not in files_df.columns:
+    if files_df is None or files_df.empty:
         return files_df
-    # A row with no key is its own library
-    keys = files_df[SRA_LIBRARY_KEY_COL].astype(object)
-    keys = keys.where(
-        keys.notna(), pd.Series(files_df.index, index=files_df.index).map("_row{}".format)
-    )
-    if not keys.duplicated().any():
-        return files_df
+    sets_by_uuid = {}
+    if sequence_file_set_df is not None and not sequence_file_set_df.empty:
+        set_filename_cols = _filename_columns(sequence_file_set_df.columns)
+        for _, set_row in sequence_file_set_df.iterrows():
+            names = [set_row[col] for col in set_filename_cols if not is_empty(set_row[col])]
+            sets_by_uuid.setdefault(set_row["sequence_file_set_uuid"], names)
 
     filename_cols = _filename_columns(files_df.columns)
-    rows = []
-    for _, group in files_df.groupby(keys, sort=False):
-        row = group.iloc[0].copy()
-        if len(group) > 1:
-            names = [
-                name
-                for _, part in group.iterrows()
-                for name in (part[col] for col in filename_cols)
-                if not is_empty(name)
-            ]
-            row = row.drop(filename_cols)
+    rows, seen, problems = [], set(), []
+    for _, row in files_df.iterrows():
+        library_id = row.get("library_ID")
+        uuids = row.get("_sequence_file_set_uuids")
+        uuids = [u for u in (uuids if isinstance(uuids, list) else []) if not is_empty(u)]
+        if not uuids:
+            problems.append(f"{library_id}: no SequenceFileSet")
+            continue
+        for set_uuid in uuids:
+            if set_uuid in seen:
+                continue
+            seen.add(set_uuid)
+            names = sets_by_uuid.get(set_uuid)
+            if not names:
+                problems.append(f"{library_id}: SequenceFileSet {set_uuid} has no files")
+                continue
+            run = row.drop(filename_cols)
             for n, name in enumerate(names, start=1):
-                row[_filename_col(n)] = name
-            row["library_ID"] = row[SRA_LIBRARY_KEY_COL]
-        rows.append(row)
+                run[_filename_col(n)] = name
+            if SRA_LIBRARY_KEY_COL in row.index and not is_empty(row[SRA_LIBRARY_KEY_COL]):
+                run["library_ID"] = row[SRA_LIBRARY_KEY_COL]
+            run[SRA_SEQUENCE_FILE_SET_UUID_COL] = set_uuid
+            rows.append(run)
+    if problems:
+        raise ValueError(
+            "SRA XML needs one SequenceFileSet with files per run: " + "; ".join(problems)
+        )
     return pd.DataFrame(rows).reset_index(drop=True)
 
 
@@ -184,25 +204,39 @@ def _add_bioproject_action(root, config, project):
     _identifier(add_data, namespace, project["spuid"])
 
 
-def _add_biosample_action(root, namespace, row: pd.Series):
+def _biosample_spuid(biosample_spuids: dict, sample_name):
+    spuid = biosample_spuids.get(sample_name)
+    if is_empty(spuid):
+        raise ValueError(f"SRA XML has no BioSample SPUID (library uuid) for {sample_name}")
+    return spuid
+
+
+def _add_biosample_action(root, namespace, row: pd.Series, spuid):
     sample_name = row[BIOSAMPLE_ID_COL]
     organism = row.get(BIOSAMPLE_ORGANISM_COL)
     add_data = ET.SubElement(ET.SubElement(root, "Action"), "AddData", target_db="BioSample")
     content = ET.SubElement(ET.SubElement(add_data, "Data", content_type="XML"), "XmlContent")
     biosample = ET.SubElement(content, "BioSample", schema_version="2.0")
-    _spuid(ET.SubElement(biosample, "SampleId"), namespace, sample_name)
+    _spuid(ET.SubElement(biosample, "SampleId"), namespace, spuid)
     if not is_empty(organism):
         ET.SubElement(ET.SubElement(biosample, "Organism"), "OrganismName").text = _text(organism)
     ET.SubElement(biosample, "Package").text = biosample_package(organism)
     attributes = ET.SubElement(biosample, "Attributes")
+    # The SPUID is a uuid, so the readable CRO group name goes in as sample_name
+    ET.SubElement(attributes, "Attribute", attribute_name="sample_name").text = _text(sample_name)
     for col, value in row.items():
         if col in (BIOSAMPLE_ID_COL, BIOSAMPLE_ORGANISM_COL) or is_empty(value):
             continue
         ET.SubElement(attributes, "Attribute", attribute_name=col.lstrip("*")).text = _text(value)
-    _identifier(add_data, namespace, sample_name)
+    _identifier(add_data, namespace, spuid)
 
 
-def _add_files_action(root, namespace, project_spuid, row: pd.Series, filename_cols, s3_location):
+def _add_files_action(
+    root, namespace, project_spuid, biosample_spuid, row: pd.Series, filename_cols, s3_location
+):
+    run_spuid = row.get(SRA_SEQUENCE_FILE_SET_UUID_COL)
+    if is_empty(run_spuid):
+        raise ValueError(f"SRA XML has no run SPUID (SequenceFileSet uuid) for {row['library_ID']}")
     add_files = ET.SubElement(ET.SubElement(root, "Action"), "AddFiles", target_db="SRA")
     for col in filename_cols:
         if is_empty(row.get(col)):
@@ -219,12 +253,10 @@ def _add_files_action(root, namespace, project_spuid, row: pd.Series, filename_c
         if name == "library_layout":
             text = text.upper()
         ET.SubElement(add_files, "Attribute", name=name).text = text
-    for target, spuid in (("BioProject", project_spuid), ("BioSample", row.get("sample_name"))):
-        if is_empty(spuid):
-            continue
+    for target, spuid in (("BioProject", project_spuid), ("BioSample", biosample_spuid)):
         ref = ET.SubElement(add_files, "AttributeRefId", name=target)
         _spuid(ET.SubElement(ref, "RefId"), namespace, spuid)
-    _identifier(add_files, namespace, row["library_ID"])
+    _identifier(add_files, namespace, run_spuid)
 
 
 def build_sra_submission_xml(
@@ -235,6 +267,7 @@ def build_sra_submission_xml(
     project: dict,
     release_date: date,
     s3_prefix: str,
+    biosample_spuids: dict,
     s3_bucket: str = DEFAULT_S3_BUCKET,
     include_bioproject: bool = True,
 ) -> ET.ElementTree:
@@ -243,6 +276,10 @@ def build_sra_submission_xml(
 
     project holds the BioProject's spuid, title and description. When
     include_bioproject is False the project is only referenced by SPUID.
+    biosample_spuids maps each sample_name (CRO group) to its BioSample SPUID,
+    the group's GEX library uuid (ATAC without GEX). files_df has one row per
+    run, as split_sequence_file_set_rows makes it, and each run's SPUID is its
+    SequenceFileSet uuid. A missing one raises.
     Each SRA file is a <File cloud_url="s3://{s3_bucket}/{s3_prefix}/{filename}">.
     """
     namespace = config["spuid_namespace"]
@@ -255,14 +292,21 @@ def build_sra_submission_xml(
     if biosample_df is not None and BIOSAMPLE_ID_COL in biosample_df.columns:
         for _, row in biosample_df.iterrows():
             if not is_empty(row[BIOSAMPLE_ID_COL]):
-                _add_biosample_action(root, namespace, row)
+                spuid = _biosample_spuid(biosample_spuids, row[BIOSAMPLE_ID_COL])
+                _add_biosample_action(root, namespace, row, spuid)
 
     if files_df is not None and "library_ID" in files_df.columns:
         filename_cols = _filename_columns(files_df.columns)
         for _, row in files_df.iterrows():
             if not is_empty(row["library_ID"]):
                 _add_files_action(
-                    root, namespace, project["spuid"], row, filename_cols, (s3_bucket, s3_prefix)
+                    root,
+                    namespace,
+                    project["spuid"],
+                    _biosample_spuid(biosample_spuids, row.get("sample_name")),
+                    row,
+                    filename_cols,
+                    (s3_bucket, s3_prefix),
                 )
 
     tree = ET.ElementTree(root)

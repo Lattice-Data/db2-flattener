@@ -13,13 +13,15 @@ from db2_flattener.flatten.sra_xml import (
     build_sra_submission_xml,
     default_release_date,
     load_sra_submission_config,
-    merge_library_rows,
     s3_cloud_url,
+    split_sequence_file_set_rows,
 )
 from db2_flattener.utils import is_empty
 
 RELEASE = date(2027, 12, 9)
 PROJECT = {"spuid": "mfs-uuid", "title": "Liver CRISPRi screen", "description": "Mouse liver."}
+# BioSample SPUID per CRO group: its GEX library's uuid
+BIOSAMPLE_SPUIDS = {"S1": "s1-gex-uuid", "S2": "s2-gex-uuid"}
 
 
 def config():
@@ -53,6 +55,7 @@ def files_df():
             "filename2": ["s1_R2.fastq.gz", "s2_R2.fastq.gz"],
             "filename": ["s1_R1.fastq.gz", "s2_R1.fastq.gz"],
             "filename10": ["s1_I10.fastq.gz", None],
+            "_sequence_file_set_uuid": ["s1-set", "s2-set"],
         }
     )
 
@@ -65,6 +68,7 @@ def build(include_bioproject=True):
         project=PROJECT,
         release_date=RELEASE,
         s3_prefix="orders/AN1/fastq",
+        biosample_spuids=BIOSAMPLE_SPUIDS,
         include_bioproject=include_bioproject,
     ).getroot()
 
@@ -117,12 +121,12 @@ def test_later_sets_reference_bioproject_without_creating_it():
 def test_biosample_package_attributes_and_identifier():
     samples = build().findall("Action/AddData[@target_db='BioSample']")
     human = samples[0].find("Data/XmlContent/BioSample")
-    assert human.findtext("SampleId/SPUID") == "S1"
+    assert human.findtext("SampleId/SPUID") == "s1-gex-uuid"
     assert human.findtext("Organism/OrganismName") == "Homo sapiens"
     assert human.findtext("Package") == "Human.1.0"
     attrs = {a.get("attribute_name"): a.text for a in human.findall("Attributes/Attribute")}
-    assert attrs == {"library_id": "S1_GEX", "tissue": "liver"}
-    assert samples[0].findtext("Identifier/SPUID") == "S1"
+    assert attrs == {"sample_name": "S1", "library_id": "S1_GEX", "tissue": "liver"}
+    assert samples[0].findtext("Identifier/SPUID") == "s1-gex-uuid"
 
     mouse = samples[1].find("Data/XmlContent/BioSample")
     assert mouse.findtext("Package") == "Model.organism.animal.1.0"
@@ -149,8 +153,8 @@ def test_sra_files_attributes_and_refs():
         "library_layout": "PAIRED",
         "library_construction_protocol": "10x 3' v3",
     }
-    assert first.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") == "S1"
-    assert first.findtext("Identifier/SPUID") == "S1_GEX"
+    assert first.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") == "s1-gex-uuid"
+    assert first.findtext("Identifier/SPUID") == "s1-set"
 
     second = build().findall("Action/AddFiles")[1]
     assert len(second.findall("File")) == 2
@@ -194,33 +198,41 @@ def test_write_sra_chunked_outputs_writes_xml_per_set(tmp_path):
     flattener = DB2Flattener.__new__(DB2Flattener)
     real_chunk = flattener._chunk_sra_by_sample_name
     flattener._chunk_sra_by_sample_name = lambda df: real_chunk(df, max_bytes=100)
-    files = files_df().assign(file_size=[60, 60])
+    files = files_df().assign(file_size=[60, 60], _sequence_file_set_uuids=[["s1-set"], ["s2-set"]])
     sra_xml = {
         "config": config(),
         "project": PROJECT,
         "release_date": RELEASE,
         "s3_bucket": "my-bucket",
         "s3_prefix": "p",
+        "biosample_spuids": BIOSAMPLE_SPUIDS,
+        "sequence_file_sets": pd.DataFrame(
+            {
+                "sequence_file_set_uuid": ["s1-set", "s2-set"],
+                "filename": ["s1_R1.fastq.gz", "s2_R1.fastq.gz"],
+                "filename2": ["s1_R2.fastq.gz", "s2_R2.fastq.gz"],
+            }
+        ),
     }
 
     flattener._write_sra_chunked_outputs(tmp_path, files, biosample_df(), sra_xml=sra_xml)
 
-    set1 = ET.parse(tmp_path / "sra_submission_set1.xml").getroot()
-    set2 = ET.parse(tmp_path / "sra_submission_set2.xml").getroot()
+    set1 = ET.parse(tmp_path / "set1" / "submission.xml").getroot()
+    set2 = ET.parse(tmp_path / "set2" / "submission.xml").getroot()
     assert set1.find("Action/AddData[@target_db='BioProject']") is not None
     assert set2.find("Action/AddData[@target_db='BioProject']") is None
     assert [
         s.text for s in set1.findall("Action/AddData/Data/XmlContent/BioSample/SampleId/SPUID")
-    ] == ["S1"]
-    assert [s.text for s in set2.findall("Action/AddFiles/Identifier/SPUID")] == ["S2_GEX"]
-    assert (tmp_path / "sra_submission_set1.xml").read_text().startswith("<?xml")
+    ] == ["s1-gex-uuid"]
+    assert [s.text for s in set2.findall("Action/AddFiles/Identifier/SPUID")] == ["s2-set"]
+    assert (tmp_path / "set1" / "submission.xml").read_text().startswith("<?xml")
     assert set2.find("Action/AddFiles/File").get("cloud_url") == "s3://my-bucket/p/s2_R1.fastq.gz"
 
 
 def test_write_sra_chunked_outputs_skips_xml_by_default(tmp_path):
     flattener = DB2Flattener.__new__(DB2Flattener)
     flattener._write_sra_chunked_outputs(tmp_path, files_df(), biosample_df())
-    assert not list(tmp_path.glob("*.xml"))
+    assert not list(tmp_path.rglob("*.xml"))
 
 
 @pytest.mark.parametrize(
@@ -273,34 +285,63 @@ def crispr_split_files():
     )
 
 
-def test_merge_library_rows_joins_crispr_sets_into_one_library():
-    merged = merge_library_rows(crispr_split_files())
-    assert list(merged["library_ID"]) == ["S1_GEX", "S1_CRI"]
-    cri = merged.iloc[1]
-    assert [cri["filename"], cri["filename2"], cri["filename3"], cri["filename4"]] == [
-        "cri1_R1.fastq.gz",
-        "cri1_R2.fastq.gz",
-        "cri2_R1.fastq.gz",
-        "cri2_R2.fastq.gz",
+def sequence_file_sets():
+    """Each SequenceFileSet's own files, as create_sequence_file_set_dataframe builds them."""
+    return pd.DataFrame(
+        {
+            "sequence_file_set_uuid": ["g1", "g2", "c1", "c2"],
+            "filename": [
+                "gex1_R1.fastq.gz",
+                "gex2_R1.fastq.gz",
+                "cri1_R1.fastq.gz",
+                "cri2_R1.fastq.gz",
+            ],
+            "filename2": [
+                "gex1_R2.fastq.gz",
+                "gex2_R2.fastq.gz",
+                "cri1_R2.fastq.gz",
+                "cri2_R2.fastq.gz",
+            ],
+            "filename3": ["gex1_I1.fastq.gz", None, None, None],
+        }
+    )
+
+
+def test_split_gives_each_sequence_file_set_its_own_row():
+    runs = split_sequence_file_set_rows(crispr_split_files(), sequence_file_sets())
+    assert list(runs["_sequence_file_set_uuid"]) == ["g1", "g2", "c1", "c2"]
+    # library_ID is the unsuffixed library on every set's row
+    assert list(runs["library_ID"]) == ["S1_GEX", "S1_GEX", "S1_CRI", "S1_CRI"]
+    g1, g2 = runs.iloc[0], runs.iloc[1]
+    assert [g1["filename"], g1["filename2"], g1["filename3"]] == [
+        "gex1_R1.fastq.gz",
+        "gex1_R2.fastq.gz",
+        "gex1_I1.fastq.gz",
     ]
-    gex = merged.iloc[0]
-    assert [gex["filename"], gex["filename2"], gex["filename3"]] == [
-        "gex_R1.fastq.gz",
-        "gex_R2.fastq.gz",
-        "gex_I1.fastq.gz",
-    ]
-    assert is_empty(gex["filename4"])
+    assert [g2["filename"], g2["filename2"]] == ["gex2_R1.fastq.gz", "gex2_R2.fastq.gz"]
+    assert is_empty(g2.get("filename3"))
+    assert list(runs["options"]) == ["", "", "--ignoreNames", "--ignoreNames"]
 
 
-def test_merge_library_rows_leaves_unsplit_frames_alone():
-    files = crispr_split_files().iloc[:2]
-    assert merge_library_rows(files) is files
-    # frames without the hidden key (e.g. built by hand) pass through too
-    assert merge_library_rows(files_df()) is not None
-    assert list(merge_library_rows(files_df())["library_ID"]) == ["S1_GEX", "S2_GEX"]
+def test_split_keeps_a_set_listed_twice_once():
+    files = crispr_split_files()
+    files.at[1, "_sequence_file_set_uuids"] = ["g1"]
+    runs = split_sequence_file_set_rows(files.iloc[:2], sequence_file_sets())
+    assert list(runs["_sequence_file_set_uuid"]) == ["g1", "g2"]
 
 
-def test_tsv_keeps_crispr_split_but_xml_has_one_run_per_library(tmp_path):
+@pytest.mark.parametrize(
+    "uuids, problem",
+    [([], "S1_GEX: no SequenceFileSet"), (["gone"], "SequenceFileSet gone has no files")],
+)
+def test_split_refuses_runs_without_a_set_or_files(uuids, problem):
+    files = crispr_split_files().iloc[:1].copy()
+    files.at[0, "_sequence_file_set_uuids"] = uuids
+    with pytest.raises(ValueError, match=problem):
+        split_sequence_file_set_rows(files, sequence_file_sets())
+
+
+def test_xml_has_one_run_per_sequence_file_set(tmp_path):
     flattener = DB2Flattener.__new__(DB2Flattener)
     sra_xml = {
         "config": config(),
@@ -308,23 +349,104 @@ def test_tsv_keeps_crispr_split_but_xml_has_one_run_per_library(tmp_path):
         "release_date": RELEASE,
         "s3_bucket": "b",
         "s3_prefix": "p",
+        "biosample_spuids": {"S1": "gex-uuid"},
+        "sequence_file_sets": sequence_file_sets(),
     }
     bio = pd.DataFrame({"sample_name": ["S1"], "*organism": ["Homo sapiens"]})
     flattener._write_sra_chunked_outputs(tmp_path, crispr_split_files(), bio, sra_xml=sra_xml)
 
-    tsv = pd.read_csv(tmp_path / "sra_file_set1.tsv", sep="\t")
+    tsv = pd.read_csv(tmp_path / "set1" / "sra_file_set1.tsv", sep="\t")
     assert list(tsv["library_ID"]) == ["S1_GEX", "S1_CRI.1", "S1_CRI.2"]
     assert "_sra_library_id" not in tsv.columns
-    fileset = pd.read_csv(tmp_path / "sra_sequence_fileset_set1.tsv", sep="\t")
+    assert "_sequence_file_set_uuid" not in tsv.columns
+    fileset = pd.read_csv(tmp_path / "set1" / "sra_sequence_fileset_set1.tsv", sep="\t")
     assert list(fileset["library_ID"]) == ["S1_GEX", "S1_GEX", "S1_CRI.1", "S1_CRI.2"]
 
-    runs = ET.parse(tmp_path / "sra_submission_set1.xml").getroot().findall("Action/AddFiles")
-    assert [run.findtext("Identifier/SPUID") for run in runs] == ["S1_GEX", "S1_CRI"]
-    assert [a.text for a in runs[1].findall("Attribute[@name='library_name']")] == ["S1_CRI"]
-    assert [f.get("cloud_url") for f in runs[1].findall("File")] == [
-        "s3://b/p/cri1_R1.fastq.gz",
-        "s3://b/p/cri1_R2.fastq.gz",
+    runs = ET.parse(tmp_path / "set1" / "submission.xml").getroot().findall("Action/AddFiles")
+    assert [run.findtext("Identifier/SPUID") for run in runs] == ["g1", "g2", "c1", "c2"]
+    assert [run.findtext("Attribute[@name='library_name']") for run in runs] == [
+        "S1_GEX",
+        "S1_GEX",
+        "S1_CRI",
+        "S1_CRI",
+    ]
+    # Every run belongs to the group's one BioSample, the GEX library's uuid
+    assert {run.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") for run in runs} == {
+        "gex-uuid"
+    }
+    assert [f.get("cloud_url") for f in runs[0].findall("File")] == [
+        "s3://b/p/gex1_R1.fastq.gz",
+        "s3://b/p/gex1_R2.fastq.gz",
+        "s3://b/p/gex1_I1.fastq.gz",
+    ]
+    assert [f.get("cloud_url") for f in runs[3].findall("File")] == [
         "s3://b/p/cri2_R1.fastq.gz",
         "s3://b/p/cri2_R2.fastq.gz",
     ]
-    assert len(runs[0].findall("File")) == 3
+
+
+def test_build_refuses_missing_spuids():
+    with pytest.raises(ValueError, match="BioSample SPUID.*S2"):
+        build_sra_submission_xml(
+            biosample_df(),
+            files_df(),
+            config=config(),
+            project=PROJECT,
+            release_date=RELEASE,
+            s3_prefix="p",
+            biosample_spuids={"S1": "s1-gex-uuid"},
+        )
+    files = files_df().assign(_sequence_file_set_uuid=["s1-set", None])
+    with pytest.raises(ValueError, match="run SPUID.*S2_GEX"):
+        build_sra_submission_xml(
+            biosample_df(),
+            files,
+            config=config(),
+            project=PROJECT,
+            release_date=RELEASE,
+            s3_prefix="p",
+            biosample_spuids=BIOSAMPLE_SPUIDS,
+        )
+
+
+def library_row(group, uuid, feature_types, kind="droplet"):
+    return {
+        f"{kind}_based_libraries_CRO_group_identifier": group,
+        f"{kind}_based_libraries_uuid": uuid,
+        f"{kind}_based_libraries_@id": f"/{kind}_based_libraries/{uuid}/",
+        f"{kind}_based_libraries_feature_types": feature_types,
+    }
+
+
+def test_biosample_spuid_is_gex_library_uuid_else_atac():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            library_row("G1", "g1-cri", ["CRISPR Guide Capture"]),
+            library_row("G1", "g1-gex", ["Gene Expression"]),
+            # same library on a second raw matrix file
+            library_row("G1", "g1-gex", ["Gene Expression"]),
+            library_row("A1", "a1-atac", ["ATAC"]),
+        ]
+    )
+    assert flattener._biosample_spuids(main_df) == {"G1": "g1-gex", "A1": "a1-atac"}
+
+
+@pytest.mark.parametrize(
+    "rows, problem",
+    [
+        (
+            [
+                library_row("G1", "gex-1", ["Gene Expression"]),
+                library_row("G1", "gex-2", ["Gene Expression"]),
+            ],
+            "G1: 2 GEX libraries",
+        ),
+        ([library_row("G1", "cri", ["CRISPR Guide Capture"])], "G1: no GEX or ATAC"),
+    ],
+)
+def test_biosample_spuid_refuses_ambiguous_or_missing_groups(rows, problem, capsys):
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    with pytest.raises(ValueError, match="BioSample SPUID"):
+        flattener._biosample_spuids(pd.DataFrame(rows))
+    assert problem in capsys.readouterr().out

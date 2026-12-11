@@ -107,10 +107,17 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   with `DataType` `sra-run-fastq`. The filename is the one in `sra_file_setN.tsv`.
   `--s3-prefix` (the subdirectories the fastq files are in) is required with
   `--sra-xml`. `--s3-bucket` defaults to `submissions-bcp-sra`.
-- The XML has one run (`AddFiles`) per library. A CRISPR library that
-  `sra_file_setN.tsv` splits into `library_ID.1`, `.2`, … (one row per
-  SequenceFileSet) is a single run there: it uses the unsuffixed `library_ID`
-  and lists every set's files, like a GEX library.
+- The XML has one run (`AddFiles`) per SequenceFileSet, listing only that
+  set's files. A GEX library with several SequenceFileSets, which is one row in
+  `sra_file_setN.tsv`, becomes several runs. Every run of a library has the
+  unsuffixed `library_ID` as its `library_name`.
+- SPUIDs are uuids, so they stay unique across orders: each run's is its
+  SequenceFileSet's uuid, and each BioSample's is the uuid of its CRO group's
+  GEX library (or ATAC library when the group has no GEX). Runs point to their
+  group's BioSample through that uuid, and the BioSample keeps the group name
+  as its `sample_name` attribute. The run stops before writing any output if a
+  group has more than one GEX (or ATAC) library, or neither. The XML step also
+  stops if a library row has no SequenceFileSet, or a set has no files.
 - The BioSample package is `Human.1.0` for Homo sapiens and
   `Model.organism.animal.1.0` for everything else. Every other non-empty
   biosample column becomes an attribute, with the leading `*` dropped.
@@ -126,10 +133,11 @@ Layout:
     md5_checksums.tsv                    # tab-separated; file name, file checksum: RawMatrixFile geo_file_name and md5sum; omitted when no files
     {gm_alias}_guide_metadata.csv        # copy of each BIOHUB guide template
   SRA/
-    sra_biosample_setN.tsv               # paired with sra_file_setN; ≤4.8 TB per set
-    sra_file_setN.tsv                    # sample_name groups packed under 4.8 TB
-    sra_sequence_fileset_setN.tsv        # library_ID, sequence_file_set_uuid; one row per set
-    sra_submission_setN.xml              # only with --sra-xml; BioProject (set 1) + BioSample + SRA files
+    setN/                                # one folder per set; ≤4.8 TB of files each
+      sra_biosample_setN.tsv             # paired with sra_file_setN
+      sra_file_setN.tsv                  # sample_name groups packed under 4.8 TB
+      sra_sequence_fileset_setN.tsv      # library_ID, sequence_file_set_uuid; one row per set
+      submission.xml                     # only with --sra-xml; BioProject (set 1) + BioSample + SRA files
   BIOHUB/
     samples_template_setN_v#.csv         # one per GeneticModification; set1 when none; own v#
     guide_template_setN_v#.csv           # matching guide TabularFile; omitted when empty/missing; own v#

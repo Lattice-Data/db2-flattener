@@ -4,16 +4,21 @@
 
 ### Changes
 
-- New `--sra-xml` flag also writes `SRA/sra_submission_set{N}.xml`, an NCBI
+- Each SRA set's files now go in their own folder: `SRA/set{N}/` holds
+  `sra_file_set{N}.tsv`, `sra_biosample_set{N}.tsv`,
+  `sra_sequence_fileset_set{N}.tsv` and, with `--sra-xml`, `submission.xml`.
+  They used to sit directly in `SRA/`.
+- New `--sra-xml` flag also writes `SRA/set{N}/submission.xml`, an NCBI
   BioProject + BioSample + SRA submission for each SRA set. The submitter comes
   from the new `sra_submission.yaml` config (override with `--sra-xml-config`),
   and the BioProject title and description come from the MatrixFileSet's
   `submitter_comment` and `description`. `<Hold>` defaults to one year from the
   run date; `--sra-release-date` sets a different date. SRA files are listed by S3 URL:
   `s3://{--s3-bucket}/{--s3-prefix}/{filename}`. `--s3-prefix` is required, and
-  the bucket defaults to `submissions-bcp-sra`. Each library is one run in the
-  XML, so a CRISPR library's SequenceFileSets are not split the way
-  `sra_file_set{N}.tsv` splits them.
+  the bucket defaults to `submissions-bcp-sra`. Each SequenceFileSet is one run
+  in the XML, with only its own files. SPUIDs are uuids so they are unique
+  across orders: a run's is its SequenceFileSet uuid, a BioSample's is its CRO
+  group's GEX library uuid (ATAC when the group has no GEX).
 
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.
