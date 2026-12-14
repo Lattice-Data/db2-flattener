@@ -98,9 +98,36 @@ GUIDE_INTENDED_FEATURE_COLS = (
 )
 GUIDE_NA_PLACEHOLDERS = frozenset({"NA", "na", "N/A", "n/a"})
 
+# Missing-value markers written into optional columns. "not applicable" and
+# "not provided" are the INSDC terms BioSample validates attributes against.
+NOT_APPLICABLE = "not applicable"
+NOT_PROVIDED = "not provided"
+NO_DISEASE = "none"
+
+# Per-sample columns create_dataframe derives from several fields at once.
+# GEO "**cell type": one controlled-term field per sample, picked by sample type
+GEO_CELL_TYPE_COL = "geo_cell_types"
+# Tissue thickness joined with its units, e.g. "10 micrometer"
+THICKNESS_WITH_UNITS_COL = "tissues_thickness_with_units"
+# CellLine.host is a donor @id; this holds that donor's cxg_donor_id
+HOST_DONOR_ID_COL = "cell_lines_host_cxg_donor_id"
+
+# Sample fields no sheet carried before, added to GEO, SRA biosample and BIOHUB
+# under the same names. Keys are MAIN columns, values the output column.
+PART_3_PROP_MAP = {
+    "tissues_orientation": "orientation",
+    "tissues_spatial_information": "spatial_information",
+    THICKNESS_WITH_UNITS_COL: "thickness",
+    HOST_DONOR_ID_COL: "host",
+    "cell_lines_host_tissue_term_name": "host_tissue",
+    "organoids_origin_cell_types_term_name": "origin_cell_types",
+    "primary_cell_cultures_passage_number": "passage_number",
+}
+
 # Keys use _term_name suffix for columns produced by DB2_utils.split_controlled_term_columns
 PROP_MAP_GEO = {
-    "cell_lines_intended_cell_types_term_name": "**cell type",
+    # Picked per sample in create_dataframe (see GEO_CELL_TYPE_COL)
+    "geo_cell_types_term_name": "**cell type",
     "cell_lines_sample_terms_term_name": "**cell_line",
     "droplet_based_libraries_CRO_group_identifier": "*library name",
     "plate_based_libraries_CRO_group_identifier": "*library name",
@@ -118,12 +145,13 @@ PROP_MAP_GEO = {
     "non_human_donors_sex": "donor_sex",
     "non_human_donors_taxa_term_name": "*organism",
     "organoids_sample_terms_term_name": "**tissue",
-    "primary_cell_cultures_enriched_cell_types_term_name": "**cell type",
     "raw_file_samples": "samples",
     "raw_matrix_files_geo_file_name": "processed data file",
     "sequence_file_sets_sequencing_platform": "*instrument model",
     "tissues_developmental_stages_term_name": "donor_dev_stage",
-    "tissues_enriched_cell_types_term_name": "**cell type",
+    "cell_lines_developmental_stages_term_name": "donor_dev_stage",
+    "organoids_developmental_stages_term_name": "donor_dev_stage",
+    "primary_cell_cultures_developmental_stages_term_name": "donor_dev_stage",
     "tissues_sample_terms_term_name": "**tissue",
     "tissues_sources_title": "source",
     "cell_lines_sources_title": "source",
@@ -131,8 +159,22 @@ PROP_MAP_GEO = {
     "primary_cell_cultures_sources_title": "source",
     "experimental_conditions_summary": "experimental_condition_summary",
     "tissues_selection_kits": "selection_kits",
+    "cell_lines_selection_kits": "selection_kits",
+    "organoids_selection_kits": "selection_kits",
+    "primary_cell_cultures_selection_kits": "selection_kits",
     "tissues_selection_markers": "selection_markers",
+    "cell_lines_selection_markers": "selection_markers",
+    "organoids_selection_markers": "selection_markers",
+    "primary_cell_cultures_selection_markers": "selection_markers",
     "tissues_selection_methods": "selection_methods",
+    "cell_lines_selection_methods": "selection_methods",
+    "organoids_selection_methods": "selection_methods",
+    "primary_cell_cultures_selection_methods": "selection_methods",
+    "tissues_diseases_term_name": "disease",
+    "cell_lines_diseases_term_name": "disease",
+    "organoids_diseases_term_name": "disease",
+    "primary_cell_cultures_diseases_term_name": "disease",
+    **PART_3_PROP_MAP,
 }
 
 PROP_MAP_BIOHUB = {
@@ -149,27 +191,64 @@ PROP_MAP_BIOHUB = {
     "tissues_upper_bound_age": "tissues_upper_bound_age",
     "tissues_lower_bound_age": "tissues_lower_bound_age",
     "tissues_age_units": "tissues_age_units",
+    # Coalesced into the tissue columns above, which combine into 'age'
+    "primary_cell_cultures_upper_bound_age": "tissues_upper_bound_age",
+    "primary_cell_cultures_lower_bound_age": "tissues_lower_bound_age",
+    "primary_cell_cultures_age_units": "tissues_age_units",
     "tissues_diseases_term_id": "disease_ontology_term_id",
+    "cell_lines_diseases_term_id": "disease_ontology_term_id",
+    "organoids_diseases_term_id": "disease_ontology_term_id",
+    "primary_cell_cultures_diseases_term_id": "disease_ontology_term_id",
     "tissues_enriched_cell_types_term_name": "suspension_enriched_cell_types",
+    "cell_lines_enriched_cell_types_term_name": "suspension_enriched_cell_types",
+    "organoids_enriched_cell_types_term_name": "suspension_enriched_cell_types",
+    "primary_cell_cultures_enriched_cell_types_term_name": "suspension_enriched_cell_types",
+    "tissues_depleted_cell_types_term_name": "suspension_depleted_cell_types",
+    "cell_lines_depleted_cell_types_term_name": "suspension_depleted_cell_types",
+    "organoids_depleted_cell_types_term_name": "suspension_depleted_cell_types",
+    "primary_cell_cultures_depleted_cell_types_term_name": "suspension_depleted_cell_types",
     "tissues_sample_terms_term_id": "tissue_ontology_term_id",
     "cell_lines_sample_terms_term_id": "tissue_ontology_term_id",
+    "organoids_sample_terms_term_id": "tissue_ontology_term_id",
+    # Only CL terms are kept; create_biohub_dataframe drops the rest
+    "primary_cell_cultures_sample_terms_term_id": "tissue_ontology_term_id",
     "cell_lines_intended_cell_types_term_name": "intended_cell_types",
     "organoids_intended_cell_types_term_name": "intended_cell_types",
     "tissues_developmental_stages_term_id": "development_stage_ontology_term_id",
+    "organoids_developmental_stages_term_id": "development_stage_ontology_term_id",
+    "primary_cell_cultures_developmental_stages_term_id": "development_stage_ontology_term_id",
     "tissues_multiplexing_barcodes": "sample_probe_barcode",
     "cell_lines_multiplexing_barcodes": "sample_probe_barcode",
+    "organoids_multiplexing_barcodes": "sample_probe_barcode",
+    "primary_cell_cultures_multiplexing_barcodes": "sample_probe_barcode",
     "tissues_RT_indexes": "RT_index",
     "cell_lines_RT_indexes": "RT_index",
     "organoids_RT_indexes": "RT_index",
     "primary_cell_cultures_RT_indexes": "RT_index",
     "tissues_@type": "tissue_type",
     "cell_lines_@type": "tissue_type",
+    "organoids_@type": "tissue_type",
+    "primary_cell_cultures_@type": "tissue_type",
     "tissues_selection_markers": "suspension_enrichment_factors",
+    "cell_lines_selection_markers": "suspension_enrichment_factors",
+    "organoids_selection_markers": "suspension_enrichment_factors",
+    "primary_cell_cultures_selection_markers": "suspension_enrichment_factors",
     "tissues_selection_kits": "suspension_selection_kits",
+    "cell_lines_selection_kits": "suspension_selection_kits",
+    "organoids_selection_kits": "suspension_selection_kits",
+    "primary_cell_cultures_selection_kits": "suspension_selection_kits",
+    "tissues_selection_methods": "selection_methods",
+    "cell_lines_selection_methods": "selection_methods",
+    "organoids_selection_methods": "selection_methods",
+    "primary_cell_cultures_selection_methods": "selection_methods",
     "tissues_suspension_type": "suspension_type",
     "cell_lines_suspension_type": "suspension_type",
+    "organoids_suspension_type": "suspension_type",
+    "primary_cell_cultures_suspension_type": "suspension_type",
     "tissues_preservation_method": "preservation_method",
     "cell_lines_preservation_method": "preservation_method",
+    "organoids_preservation_method": "preservation_method",
+    "primary_cell_cultures_preservation_method": "preservation_method",
     "tissues_sources_title": "source",
     "cell_lines_sources_title": "source",
     "organoids_sources_title": "source",
@@ -178,7 +257,36 @@ PROP_MAP_BIOHUB = {
     "experimental_conditions_summary": "experimental_condition_summary",
     "genetic_modifications_strategy": "genetic_perturbation_strategy",
     "sequence_file_sets_is_pilot_order": "is_pilot_data",
+    **PART_3_PROP_MAP,
 }
+
+# Optional GEO columns: filled with these where a row has no value, and left
+# out of the sheet when no row has one.
+GEO_COLUMN_DEFAULTS = {
+    "disease": NO_DISEASE,
+    "selection_kits": NOT_APPLICABLE,
+    "selection_markers": NOT_APPLICABLE,
+    "selection_methods": NOT_APPLICABLE,
+    "donor_dev_stage": NOT_PROVIDED,
+    "**cell type": NOT_PROVIDED,
+    **dict.fromkeys(PART_3_PROP_MAP.values(), NOT_APPLICABLE),
+}
+
+# Optional BIOHUB columns, handled the same way as GEO_COLUMN_DEFAULTS
+BIOHUB_COLUMN_DEFAULTS = {
+    "suspension_enriched_cell_types": NOT_APPLICABLE,
+    "suspension_selection_kits": NOT_APPLICABLE,
+    "suspension_enrichment_factors": NOT_APPLICABLE,
+    "selection_methods": NOT_APPLICABLE,
+    "suspension_depleted_cell_types": NOT_APPLICABLE,
+    **dict.fromkeys(PART_3_PROP_MAP.values(), NOT_APPLICABLE),
+}
+
+# BIOHUB columns that warn, naming the samples, wherever a row is left blank
+BIOHUB_WARN_IF_BLANK = ("tissue_ontology_term_id", "suspension_type")
+
+# A primary cell culture's tissue_ontology_term_id must be a Cell Ontology term
+BIOHUB_PRIMARY_CELL_CULTURE_TERM_PREFIX = "CL:"
 
 PROP_MAP_SAMPLES = {
     "raw_matrix_files_geo_file_name": "processed data file",
@@ -399,4 +507,8 @@ REFORMAT_LIST = [
     "suspension_enrichment_factors",
     "suspension_selection_kits",
     "intended_cell_types",
+    "selection_methods",
+    "suspension_enriched_cell_types",
+    "suspension_depleted_cell_types",
+    "origin_cell_types",
 ]

@@ -29,6 +29,8 @@ def gex_row(**overrides):
         "raw_file_samples": "sample1",
         "tissues_sample_terms_term_name": "liver",
         "tissues_enriched_cell_types_term_name": "hepatocyte",
+        # create_dataframe picks this per sample from the cell type fields
+        "geo_cell_types_term_name": "hepatocyte",
         "tissues_developmental_stages_term_name": "adult",
         "human_donors_cxg_donor_id": None,
         "human_donors_sex": None,
@@ -66,9 +68,14 @@ def test_prop_map_geo_keeps_library_strategy():
     assert PROP_MAP_GEO["cell_lines_sources_title"] == "source"
     assert PROP_MAP_GEO["organoids_sources_title"] == "source"
     assert PROP_MAP_GEO["primary_cell_cultures_sources_title"] == "source"
-    assert PROP_MAP_GEO["cell_lines_intended_cell_types_term_name"] == "**cell type"
-    assert PROP_MAP_GEO["tissues_enriched_cell_types_term_name"] == "**cell type"
-    assert PROP_MAP_GEO["primary_cell_cultures_enriched_cell_types_term_name"] == "**cell type"
+    assert PROP_MAP_GEO["geo_cell_types_term_name"] == "**cell type"
+    assert "tissues_enriched_cell_types_term_name" not in PROP_MAP_GEO
+    for sample_type in ("tissues", "cell_lines", "organoids", "primary_cell_cultures"):
+        assert PROP_MAP_GEO[f"{sample_type}_selection_kits"] == "selection_kits"
+        assert PROP_MAP_GEO[f"{sample_type}_selection_markers"] == "selection_markers"
+        assert PROP_MAP_GEO[f"{sample_type}_selection_methods"] == "selection_methods"
+        assert PROP_MAP_GEO[f"{sample_type}_developmental_stages_term_name"] == "donor_dev_stage"
+        assert PROP_MAP_GEO[f"{sample_type}_diseases_term_name"] == "disease"
 
 
 def test_create_geo_dataframe_adds_new_columns():
@@ -163,15 +170,24 @@ def test_create_geo_dataframe_omits_donor_ethnicity_for_cell_line():
     assert "donor_ethnicity" not in geo_df.columns
 
 
-def test_create_geo_dataframe_includes_intended_cell_types():
+def test_create_geo_dataframe_cell_type_reads_only_the_picked_column():
     flattener = make_flattener()
-    main_df = pd.DataFrame([gex_row(cell_lines_intended_cell_types_term_name="hepatocyte")])
+    main_df = pd.DataFrame(
+        [
+            gex_row(
+                cell_lines_intended_cell_types_term_name="hepatocyte",
+                cell_lines_enriched_cell_types_term_name="monocyte",
+                geo_cell_types_term_name="hepatocyte",
+            )
+        ]
+    )
 
     geo_df = flattener.create_geo_dataframe(main_df)
 
     assert list(geo_df["**cell type"]) == ["hepatocyte"]
     assert "intended_cell_types" not in geo_df.columns
     assert "cell_lines_intended_cell_types_term_name" not in geo_df.columns
+    assert "geo_cell_types_term_name" not in geo_df.columns
 
 
 def test_create_geo_dataframe_includes_tissue_selection_columns():
