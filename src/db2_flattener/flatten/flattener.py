@@ -3717,6 +3717,12 @@ class DB2Flattener:
         )
         return None
 
+    # Sample reference fields left out of the referenced-object columns.
+    # CellLine.host is a donor, but not the one the line came from: flattened,
+    # its values would join the 'donors' donor in human_donors_* /
+    # non_human_donors_*, so donor id, sex and organism would mix the two.
+    UNFLATTENED_REFERENCE_FIELDS = frozenset({"host"})
+
     def _flatten_resolved_references(
         self, sample_obj, lib_data, sample_metadata, sample_key, resolved_controlled_terms
     ):
@@ -3728,6 +3734,10 @@ class DB2Flattener:
         for field_name, ref_types in config.get("references", {}).items():
             ref_type_list = [ref_types] if isinstance(ref_types, str) else ref_types
             if "controlled_terms" in ref_type_list:
+                continue
+            # References are grouped by object type, not by field, so a field
+            # pointing at the same type as another would merge into its columns
+            if field_name in self.UNFLATTENED_REFERENCE_FIELDS:
                 continue
 
             refs = extract_references_from_field(

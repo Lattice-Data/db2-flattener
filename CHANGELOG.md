@@ -41,6 +41,13 @@
 - BIOHUB multi-value `suspension_enriched_cell_types`, `selection_methods`,
   `suspension_depleted_cell_types` and `origin_cell_types` cells join with `|`.
 
+### Fixes
+
+- A cell line's `host` donor no longer merges into its donor columns. Before,
+  `human_donors_*` / `non_human_donors_*` joined the host with the `donors`
+  donor, so donor id, sex and organism on GEO, SRA biosample, SAMPLES and BIOHUB
+  mixed the two.
+
 ## 2.0.0
 
 ### Breaking changes
