@@ -3499,16 +3499,21 @@ class DB2Flattener:
 
     @classmethod
     def _biohub_sample_labels(cls, df) -> pd.Series:
-        """The sample name(s) each BIOHUB row is reported under in warnings."""
-        for col in ("sample_name", "raw_file_samples"):
-            if col in df.columns:
-                return df[col].map(
-                    lambda v: (
-                        "; ".join(map(str, to_items(list(v) if isinstance(v, tuple) else v)))
-                        or "(unnamed sample)"
-                    )
-                )
-        return pd.Series("(unnamed sample)", index=df.index)
+        """
+        The sample name(s) each BIOHUB row is reported under in warnings.
+
+        Coalesced per row: biohub_source_dataframe mixes multiplexed rows, which
+        carry sample_name, with plain MAIN rows, which carry only raw_file_samples.
+        """
+        names = cls._coalesce_columns(df, ["sample_name", "raw_file_samples"])
+        if names is None:
+            return pd.Series("(unnamed sample)", index=df.index)
+        return names.map(
+            lambda v: (
+                "; ".join(map(str, to_items(list(v) if isinstance(v, tuple) else v)))
+                or "(unnamed sample)"
+            )
+        )
 
     def _keep_cl_primary_cell_culture_terms(self, df):
         """

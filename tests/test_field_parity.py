@@ -349,3 +349,31 @@ def test_create_dataframe_end_to_end_derived_columns():
 
     assert list(main_df["geo_cell_types_term_name"]) == ["monocyte"]
     assert list(main_df[THICKNESS_WITH_UNITS_COL]) == ["10 micrometer"]
+
+
+def test_biohub_warnings_label_mixed_multiplexed_and_plain_rows(capsys):
+    """A plain row (raw_file_samples only) beside a multiplexed one (sample_name)."""
+    biohub(
+        [
+            {
+                "sample_name": "mux1",
+                "tissues_@type": ["Tissue", "Biosample", "Item"],
+                "tissues_sample_terms_term_id": "UBERON:0002048",
+                "tissues_suspension_type": "cell",
+            },
+            {
+                "raw_file_samples": "pcc1",
+                "primary_cell_cultures_@type": ["PrimaryCellCulture", "Biosample", "Item"],
+                "primary_cell_cultures_sample_terms_term_id": "UBERON:0002107",
+                "primary_cell_cultures_suspension_type": "cell",
+            },
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "dropped non-CL: terms from 1 sample(s): pcc1: UBERON:0002107" in out
+    assert (
+        "tissue_ontology_term_id is blank for 1 sample(s): "
+        "pcc1 (only non-CL: terms: UBERON:0002107)"
+    ) in out
+    assert "(unnamed sample)" not in out
