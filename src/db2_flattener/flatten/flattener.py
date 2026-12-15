@@ -10,9 +10,14 @@ from db2_flattener.flatten.biohub_version import next_biohub_version
 from db2_flattener.gather import lattice as DB2lattice
 from db2_flattener.gather.gatherer import DB2Gatherer
 from db2_flattener.schema.constants import (
+    BIOHUB_COLUMN_DEFAULTS,
+    BIOHUB_PRIMARY_CELL_CULTURE_TERM_PREFIX,
     BIOHUB_SORT_ONTOLOGY_IDS,
+    BIOHUB_WARN_IF_BLANK,
     EXPERIMENTAL_CONDITION_SUMMARY_COL,
     GENETIC_PERTURBATION_MAP,
+    GEO_CELL_TYPE_COL,
+    GEO_COLUMN_DEFAULTS,
     GEO_FLEX_LIBRARY_PROTOCOLS,
     GEO_INSTRUMENT_MODEL_MAP,
     GEO_LIBRARY_STRATEGY_FEATURE_COL,
@@ -30,9 +35,13 @@ from db2_flattener.schema.constants import (
     GUIDE_INTENDED_FEATURE_COLS,
     GUIDE_METADATA_COLUMN_MAP,
     GUIDE_NA_PLACEHOLDERS,
+    HOST_DONOR_ID_COL,
     LIBRARY_CONSTRUCTION_TECHNOLOGY_TERM_ID_COLS,
     LIBRARY_GROUP_ID_COLS,
     MULTIOME_LIBRARY_TERM_IDS,
+    NO_DISEASE,
+    NOT_APPLICABLE,
+    PART_3_PROP_MAP,
     PROP_MAP_BIOHUB,
     PROP_MAP_GEO,
     PROP_MAP_SAMPLES,
@@ -48,6 +57,7 @@ from db2_flattener.schema.constants import (
     SRA_FILE_PLATFORM_PREFIXES,
     SRA_LIBRARY_ID_MULTIPLEXING_SUFFIX_MAP,
     SRA_LIBRARY_ID_SUFFIX_MAP,
+    THICKNESS_WITH_UNITS_COL,
     TISSUE_TYPE_MAP,
     Configs,
 )
@@ -57,6 +67,7 @@ from db2_flattener.utils import (
     collapse_duplicate_columns,
     combine_bound_columns,
     expand_list_column,
+    extract_controlled_term_id,
     extract_references_from_field,
     extract_uuid_from_id,
     get_config_obj_type,
@@ -495,6 +506,9 @@ class DB2Flattener:
                             sample_key,
                             resolved_controlled_terms,
                         )
+                        self._add_derived_sample_fields(
+                            sample_obj, sample_type, sample_metadata[sample_key], lib_data
+                        )
 
         unnamed_samples = set()
         # Library-embedded samples left without a sample_name, which
@@ -883,6 +897,9 @@ class DB2Flattener:
             )
         geo_df = self._add_geo_molecule(geo_df)
         geo_df = self._add_geo_library_strategy(geo_df)
+        # Before the collapse, so a library whose files disagree lists both the
+        # value and the default rather than hiding the gap
+        geo_df = self._apply_column_defaults(geo_df, GEO_COLUMN_DEFAULTS)
 
         ethnicity = {}
         if "*library name" in geo_df.columns:
@@ -1418,6 +1435,28 @@ class DB2Flattener:
             split_joined=True,
         )
 
+        # New optional columns: every one is left out when no group has a value,
+        # and otherwise fills a group with no value with 'not applicable', or
+        # 'none' for disease. Only the sample types with the field are read.
+        def optional_field(field, prefixes=SAMPLE_URL_PREFIXES, gap=NOT_APPLICABLE):
+            return self._sample_field_by_library(
+                main_df,
+                sra_df["sample_name"],
+                field,
+                optional=True,
+                prefixes=prefixes,
+                gap=gap,
+            )
+
+        selection_methods = optional_field("selection_methods")
+        disease = optional_field("diseases_term_name", gap=NO_DISEASE)
+        cell_line = optional_field("sample_terms_term_name", prefixes=("cell_lines",))
+        # MAIN column -> sheet column, for the fields no sheet carried before
+        part_3 = []
+        for source, column in PART_3_PROP_MAP.items():
+            prefix, field = self._split_sample_column(source)
+            part_3.append((column, optional_field(field, prefixes=(prefix,))))
+
         # Barcodes are per row, so they do go through the collapse: that is what
         # turns rows disagreeing on the map into a list
         barcode_map = None
@@ -1483,6 +1522,10 @@ class DB2Flattener:
             ("ethnicity", ethnicity),
             ("age_lower_bound", age_lower),
             ("age_upper_bound", age_upper),
+            ("suspension_selection_methods", selection_methods),
+            ("disease", disease),
+            ("cell_line", cell_line),
+            *part_3,
         )
         for column, cells in required:
             sra_df[column] = sra_df["sample_name"].map(cells)
@@ -3323,6 +3366,7 @@ class DB2Flattener:
         Build Biohub samples dataframe from main_df
         """
         plate_experiment = self._frame_has_plate_library(main_df)
+        main_df, non_cl_samples = self._keep_cl_primary_cell_culture_terms(main_df)
         columns_to_keep = [k for k in PROP_MAP_BIOHUB if k in main_df.columns]
         columns_to_keep.extend([k for k in main_df.columns if re.search("_author_metadata_", k)])
         # Multiplexed rows already carry sample_name from the sample. Keeping
@@ -3342,6 +3386,7 @@ class DB2Flattener:
         col = "experimental_condition_summary"
         if col in biohub_df.columns:
             biohub_df[col] = biohub_df[col].map(self._join_distinct_summaries)
+        biohub_df = self._apply_column_defaults(biohub_df, BIOHUB_COLUMN_DEFAULTS)
 
         # Deduplicate rows, must join lists as they are not hashable
         list_cols = [
@@ -3449,7 +3494,100 @@ class DB2Flattener:
         if plate_experiment and "sample_probe_barcode" in biohub_df.columns:
             biohub_df = biohub_df.rename(columns={"sample_probe_barcode": "hash_index"})
 
+        self._warn_blank_biohub_columns(biohub_df, non_cl_samples)
         return biohub_df
+
+    @classmethod
+    def _biohub_sample_labels(cls, df) -> pd.Series:
+        """
+        The sample name(s) each BIOHUB row is reported under in warnings.
+
+        Coalesced per row: biohub_source_dataframe mixes multiplexed rows, which
+        carry sample_name, with plain MAIN rows, which carry only raw_file_samples.
+        """
+        names = cls._coalesce_columns(df, ["sample_name", "raw_file_samples"])
+        if names is None:
+            return pd.Series("(unnamed sample)", index=df.index)
+        return names.map(
+            lambda v: (
+                "; ".join(map(str, to_items(list(v) if isinstance(v, tuple) else v)))
+                or "(unnamed sample)"
+            )
+        )
+
+    def _keep_cl_primary_cell_culture_terms(self, df):
+        """
+        Keep only Cell Ontology terms in primary_cell_cultures_sample_terms_term_id.
+
+        BIOHUB's tissue_ontology_term_id must be a CL term for a primary cell
+        culture. Every other term is dropped and reported. Returns the filtered
+        copy and {sample label: [dropped terms]} for samples left with no CL term.
+        """
+        col = "primary_cell_cultures_sample_terms_term_id"
+        if col not in df.columns:
+            return df, {}
+
+        prefix = BIOHUB_PRIMARY_CELL_CULTURE_TERM_PREFIX
+        labels = self._biohub_sample_labels(df)
+        dropped_by_sample: dict[str, set[str]] = {}
+        left_without_cl: dict[str, list[str]] = {}
+        kept_cells = []
+        for label, value in zip(labels, df[col], strict=True):
+            terms = [str(term) for term in to_items(value)]
+            kept = [term for term in terms if term.startswith(prefix)]
+            dropped = [term for term in terms if not term.startswith(prefix)]
+            if dropped:
+                dropped_by_sample.setdefault(label, set()).update(dropped)
+                if not kept:
+                    left_without_cl[label] = sorted(set(dropped))
+            if not kept:
+                kept_cells.append(None)
+            else:
+                kept_cells.append(kept[0] if len(kept) == 1 else kept)
+
+        if dropped_by_sample:
+            details = "; ".join(
+                f"{label}: {', '.join(sorted(terms))}"
+                for label, terms in sorted(dropped_by_sample.items())
+            )
+            print(
+                f"====WARNING==== BIOHUB tissue_ontology_term_id keeps only {prefix} terms for "
+                f"primary cell cultures; dropped non-{prefix} terms from "
+                f"{len(dropped_by_sample)} sample(s): {details}"
+            )
+        df = df.copy()
+        df[col] = kept_cells
+        return df, left_without_cl
+
+    def _warn_blank_biohub_columns(self, biohub_df, non_cl_samples) -> None:
+        """Warn, naming the samples, wherever a BIOHUB_WARN_IF_BLANK column is blank."""
+        if biohub_df.empty:
+            return
+        labels = self._biohub_sample_labels(biohub_df)
+        for col in BIOHUB_WARN_IF_BLANK:
+            if col in biohub_df.columns:
+                blank = biohub_df[col].map(
+                    lambda v: is_empty(v) or (isinstance(v, (list, tuple)) and not v)
+                )
+            else:
+                blank = pd.Series(True, index=biohub_df.index)
+            if not blank.any():
+                continue
+            samples = sorted(set(labels[blank]))
+            if col == "tissue_ontology_term_id":
+                reasons = [
+                    f"{label} (only non-{BIOHUB_PRIMARY_CELL_CULTURE_TERM_PREFIX} terms: "
+                    f"{', '.join(non_cl_samples[label])})"
+                    if label in non_cl_samples
+                    else f"{label} (no sample term)"
+                    for label in samples
+                ]
+            else:
+                reasons = samples
+            print(
+                f"====WARNING==== BIOHUB {col} is blank for {len(samples)} sample(s): "
+                f"{'; '.join(reasons)}"
+            )
 
     @staticmethod
     def _map_sex_ontology_term_id(value):
@@ -3466,6 +3604,125 @@ class DB2Flattener:
             return SEX_ONTOLOGY_MAP.get(parts[0], parts[0])
         return value
 
+    @staticmethod
+    def _apply_column_defaults(df: pd.DataFrame, defaults: dict) -> pd.DataFrame:
+        """
+        Fill each optional column's empty cells with its default.
+
+        A column with no value in any row is dropped instead, so the sheet only
+        gains a column some sample actually fills. Whole-number floats, which a
+        number column holding a null is stored as, are written without '.0'.
+        """
+
+        def blank(value):
+            return is_empty(value) or (isinstance(value, (list, tuple)) and not value)
+
+        def tidy(value):
+            if isinstance(value, float) and value.is_integer():
+                return int(value)
+            return value
+
+        for column, default in defaults.items():
+            if column not in df.columns:
+                continue
+            empty = df[column].map(blank)
+            if empty.all():
+                df = df.drop(columns=[column])
+                continue
+            df[column] = [
+                default if is_blank else tidy(value)
+                for value, is_blank in zip(df[column], empty, strict=True)
+            ]
+        return df
+
+    @staticmethod
+    def _split_sample_column(column) -> tuple[str, str]:
+        """Split a MAIN sample column into (sample type prefix, field)."""
+        for prefix in SAMPLE_URL_PREFIXES:
+            if column.startswith(f"{prefix}_"):
+                return prefix, column[len(prefix) + 1 :]
+        raise ValueError(f"{column} is not a sample column")
+
+    @staticmethod
+    def _is_cl_term(term) -> bool:
+        """True for a controlled-term dict whose id is a Cell Ontology term."""
+        if not isinstance(term, dict):
+            return False
+        term_id = extract_controlled_term_id(term.get("@id", "")) or ""
+        return term_id.startswith(BIOHUB_PRIMARY_CELL_CULTURE_TERM_PREFIX)
+
+    @classmethod
+    def _geo_cell_types(cls, sample_type, metadata):
+        """
+        The controlled terms GEO '**cell type' reports for one sample.
+
+        One field per sample, never two combined: intended cell types first where
+        the sample type has them (cell lines, organoids), then enriched cell
+        types. A primary cell culture with neither falls back to its Cell
+        Ontology sample terms. None when the sample has none of these.
+        """
+        candidates = []
+        if sample_type in ("cell_lines", "organoids"):
+            candidates.append(metadata.get(f"{sample_type}_intended_cell_types"))
+        candidates.append(metadata.get(f"{sample_type}_enriched_cell_types"))
+        if sample_type == "primary_cell_cultures":
+            terms = [
+                term
+                for term in to_items(metadata.get(f"{sample_type}_sample_terms"))
+                if cls._is_cl_term(term)
+            ]
+            candidates.append(terms)
+        for value in candidates:
+            terms = [term for term in to_items(value) if isinstance(term, dict)]
+            if terms:
+                return terms
+        return None
+
+    def _add_derived_sample_fields(self, sample_obj, sample_type, metadata, lib_data):
+        """
+        Add the per-sample columns built from more than one field.
+
+        Built here, while each sample is still separate, so a file pooling
+        several samples rolls up each sample's own result.
+        """
+        metadata[GEO_CELL_TYPE_COL] = self._geo_cell_types(sample_type, metadata)
+
+        if sample_type == "tissues":
+            thickness = sample_obj.get("thickness")
+            if not is_empty(thickness):
+                units = sample_obj.get("thickness_units")
+                text = numeric_text(thickness)
+                metadata[THICKNESS_WITH_UNITS_COL] = (
+                    f"{text} {units}".strip() if not is_empty(units) else text
+                )
+
+        if sample_type == "cell_lines" and not is_empty(sample_obj.get("host")):
+            metadata[HOST_DONOR_ID_COL] = self._host_donor_id(sample_obj, lib_data)
+
+    def _host_donor_id(self, sample_obj, lib_data):
+        """The cxg_donor_id of a cell line's host donor, or None if it can't be found."""
+        host = sample_obj.get("host")
+        if isinstance(host, dict):
+            donor_id = host.get("cxg_donor_id")
+            if not is_empty(donor_id):
+                return donor_id
+            host = host.get("@id")
+        for prefix in ("human_donors", "non_human_donors"):
+            for donor in lib_data.get(prefix, []):
+                if donor.get("@id") == host and not is_empty(donor.get("cxg_donor_id")):
+                    return donor.get("cxg_donor_id")
+        print(
+            f"====WARNING==== cell line {sample_obj.get('@id')} has host {host}, but no "
+            "cxg_donor_id was found for it; its 'host' cell is left empty"
+        )
+        return None
+
+    # Sample reference fields left out of the referenced-object columns.
+    # CellLine.host is a donor, but not the one the line came from: flattened,
+    # its values would join the 'donors' donor in human_donors_* /
+    # non_human_donors_*, so donor id, sex and organism would mix the two.
+    UNFLATTENED_REFERENCE_FIELDS = frozenset({"host"})
+
     def _flatten_resolved_references(
         self, sample_obj, lib_data, sample_metadata, sample_key, resolved_controlled_terms
     ):
@@ -3477,6 +3734,10 @@ class DB2Flattener:
         for field_name, ref_types in config.get("references", {}).items():
             ref_type_list = [ref_types] if isinstance(ref_types, str) else ref_types
             if "controlled_terms" in ref_type_list:
+                continue
+            # References are grouped by object type, not by field, so a field
+            # pointing at the same type as another would merge into its columns
+            if field_name in self.UNFLATTENED_REFERENCE_FIELDS:
                 continue
 
             refs = extract_references_from_field(

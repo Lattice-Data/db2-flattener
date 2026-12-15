@@ -12,6 +12,41 @@
   cultures, alongside tissues and cell lines.
 - On all three sheets the column is omitted when no sample has a Source title, and
   left blank (no default) for a sample without one.
+- New sample columns on GEO, SRA biosample and BIOHUB: `orientation`,
+  `spatial_information`, `thickness` (with its units) from tissues, `host` (the
+  host donor's `cxg_donor_id`) and `host_tissue` from cell lines,
+  `origin_cell_types` from organoids and `passage_number` from primary cell
+  cultures.
+- SRA biosample gains `suspension_selection_methods`, `disease` and `cell_line`.
+- GEO gains `disease`. GEO `selection_kits`, `selection_markers`,
+  `selection_methods` and `donor_dev_stage` now read all four sample types.
+- GEO `**cell type` takes one field per sample: intended cell types, then
+  enriched cell types for cell lines and organoids; enriched cell types for
+  tissues; enriched cell types, then Cell Ontology sample terms for primary cell
+  cultures.
+- BIOHUB reads organoids and primary cell cultures for `tissue_type`,
+  `tissue_ontology_term_id`, `development_stage_ontology_term_id`,
+  `suspension_type`, `preservation_method`, `sample_probe_barcode` and (primary
+  cell cultures) `age`; cell lines, organoids and primary cell cultures for
+  `disease_ontology_term_id`, `suspension_enriched_cell_types`,
+  `suspension_selection_kits` and `suspension_enrichment_factors`. It gains
+  `selection_methods` and `suspension_depleted_cell_types`.
+- A primary cell culture's BIOHUB `tissue_ontology_term_id` keeps only `CL:`
+  terms, warning about each term dropped. BIOHUB warns, naming the samples,
+  whenever `tissue_ontology_term_id` or `suspension_type` is left blank.
+- Optional columns these changes add or extend are omitted when no row has a
+  value. Otherwise an empty row reads `none` for `disease`, `not provided` for
+  GEO `donor_dev_stage` and `**cell type`, and `not applicable` for the rest.
+  Existing SRA biosample columns keep their defaults.
+- BIOHUB multi-value `suspension_enriched_cell_types`, `selection_methods`,
+  `suspension_depleted_cell_types` and `origin_cell_types` cells join with `|`.
+
+### Fixes
+
+- A cell line's `host` donor no longer merges into its donor columns. Before,
+  `human_donors_*` / `non_human_donors_*` joined the host with the `donors`
+  donor, so donor id, sex and organism on GEO, SRA biosample, SAMPLES and BIOHUB
+  mixed the two.
 
 ## 2.0.0
 

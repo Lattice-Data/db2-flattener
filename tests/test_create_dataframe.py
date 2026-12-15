@@ -2035,3 +2035,57 @@ def test_summary_is_read_from_every_sample_type():
         "pooled: cell_lines condition; organoids condition; "
         "primary_cell_cultures condition; tissues condition"
     ]
+
+
+def test_cell_line_host_donor_is_not_merged_into_donor_columns():
+    """CellLine.host points at a donor too, but only 'donors' fills the donor columns."""
+    f = make_flattener()
+    f.configs = Configs(
+        FIELD_TYPES={
+            "donors": {"type": "array", "elements": "string"},
+            "host": {"type": "string"},
+        },
+        OBJECT_CONFIG={
+            "droplet_based_libraries": MIN_CONFIGS.OBJECT_CONFIG["droplet_based_libraries"],
+            "cell_lines": {
+                "api_type": "CellLine",
+                "fields": ["@id", "aliases", "donors", "host"],
+                "references": {
+                    "donors": ["human_donors", "non_human_donors"],
+                    "host": ["human_donors", "non_human_donors"],
+                },
+            },
+            "human_donors": {
+                "api_type": "HumanDonor",
+                "fields": ["@id", "cxg_donor_id", "sex"],
+                "references": {},
+            },
+        },
+    )
+    cell_line = {
+        "@id": "/cell_lines/c1/",
+        "@type": ["CellLine"],
+        "uuid": "uuid-c1",
+        "aliases": ["lab:c1"],
+        "donors": ["/human_donors/d1/"],
+        "host": "/human_donors/h1/",
+    }
+    data = _complete_data(
+        [
+            (
+                _lib("/droplet_based_libraries/l1/", ["Gene Expression"]),
+                [_rmf(sample_id="/cell_lines/c1/")],
+                [cell_line],
+            )
+        ]
+    )
+    library = next(iter(data["libraries"].values()))
+    library["human_donors"] = [
+        {"@id": "/human_donors/d1/", "cxg_donor_id": "THP-1", "sex": "male"},
+        {"@id": "/human_donors/h1/", "cxg_donor_id": "HOST1", "sex": "female"},
+    ]
+
+    main_df, _ = f.create_dataframe(data)
+
+    assert list(main_df["human_donors_cxg_donor_id"]) == ["THP-1"]
+    assert list(main_df["human_donors_sex"]) == ["male"]
