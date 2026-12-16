@@ -21,9 +21,10 @@
   group's GEX library uuid (ATAC when the group has no GEX). The BioSample title
   is the GEO title without the library strategy, and the BioProject `DataType`
   is `raw sequence reads`, checked against NCBI's allowed values. Each run's
-  `library_construction_protocol` is built from the config's
-  `sra_run.library_construction_protocol` template (`{technology}; {feature_types}`
-  by default); the TSV's `design_description` stays blank.
+  `design_description` and `library_construction_protocol` (same text) are built
+  from the config's `sra_run.library_construction_protocol` template
+  (`{technology}; {feature_types}` by default); the TSV's `design_description`
+  stays blank.
 
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.

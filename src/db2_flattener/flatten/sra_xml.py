@@ -10,6 +10,7 @@ point at it by SPUID, so a multi-set order registers one project.
 """
 
 import re
+import string
 import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
@@ -40,7 +41,11 @@ SRA_FILE_ATTRIBUTE_MAP = {
     "library_source": "library_source",
     "library_selection": "library_selection",
     "library_layout": "library_layout",
-    "design_description": "library_construction_protocol",
+    # Both SRA Experiment fields: the TSV template's design_description fills the
+    # required DESIGN_DESCRIPTION, and NCBI's sample XMLs use
+    # library_construction_protocol. No schema says which names the XML route
+    # reads, so the same text goes under both.
+    "design_description": ("design_description", "library_construction_protocol"),
 }
 SRA_FILE_DATA_TYPE = "sra-run-fastq"
 # bioproject.xsd's IntendedDataTypeSet/DataType values; NCBI rejects anything else.
@@ -118,14 +123,25 @@ def load_sra_submission_config(path=None) -> dict:
     return config
 
 
+def protocol_template_fields(template) -> list[str]:
+    """The {placeholder} names template uses, in order."""
+    if is_empty(template):
+        return []
+    return [name for _, name, _, _ in string.Formatter().parse(str(template)) if name]
+
+
 def format_library_construction_protocol(template, values: dict) -> str:
     """
-    Fill template's {technology} / {feature_types} from values (missing ones
-    blank), dropping separators an empty value leaves at either end.
+    Fill template's {technology} / {feature_types} from values, dropping
+    separators an empty value leaves at either end. A missing value, None, NaN
+    or pd.NA is blank, never the text "nan".
     """
     if is_empty(template):
         return ""
-    filled = {field: _text(values.get(field) or "") for field in PROTOCOL_FIELDS}
+    filled = {
+        field: "" if is_empty(values.get(field)) else _text(values[field])
+        for field in PROTOCOL_FIELDS
+    }
     return str(template).format(**filled).strip(" ;,")
 
 
@@ -273,14 +289,37 @@ def _biosample_spuid(biosample_spuids: dict, sample_name):
     return spuid
 
 
+def check_biosample_organisms(biosample_df: pd.DataFrame) -> None:
+    """
+    Raise, naming every BioSample (sample_name) with no *organism, since
+    biosample.xsd requires <Organism>. The flattener runs this before writing
+    any output; build_sra_submission_xml runs it again.
+    """
+    if biosample_df is None or biosample_df.empty or BIOSAMPLE_ID_COL not in biosample_df.columns:
+        return
+    organisms = (
+        biosample_df[BIOSAMPLE_ORGANISM_COL]
+        if BIOSAMPLE_ORGANISM_COL in biosample_df.columns
+        else pd.Series(None, index=biosample_df.index, dtype=object)
+    )
+    missing = [
+        str(name)
+        for name, organism in zip(biosample_df[BIOSAMPLE_ID_COL], organisms, strict=True)
+        if not is_empty(name) and is_empty(organism)
+    ]
+    if missing:
+        raise ValueError(
+            f"SRA XML: {len(missing)} BioSample(s) have no organism, which NCBI requires: "
+            + ", ".join(missing)
+        )
+
+
 def _add_biosample_action(root, namespace, row: pd.Series, spuid, title=None):
     sample_name = row[BIOSAMPLE_ID_COL]
     organism = row.get(BIOSAMPLE_ORGANISM_COL)
     add_data = ET.SubElement(ET.SubElement(root, "Action"), "AddData", target_db="BioSample")
     content = ET.SubElement(ET.SubElement(add_data, "Data", content_type="XML"), "XmlContent")
     biosample = ET.SubElement(content, "BioSample", schema_version="2.0")
-    if is_empty(organism):
-        raise ValueError(f"SRA XML BioSample {sample_name} has no organism, which NCBI requires")
     # biosample.xsd order: SampleId, Descriptor, Organism, Package, Attributes
     _spuid(ET.SubElement(biosample, "SampleId"), namespace, spuid)
     title = sample_name if is_empty(title) else title
@@ -317,18 +356,19 @@ def _add_files_action(
         cloud_url = s3_cloud_url(*s3_location, row[col])
         file_el = ET.SubElement(add_files, "File", cloud_url=cloud_url)
         ET.SubElement(file_el, "DataType").text = SRA_FILE_DATA_TYPE
-    for col, name in SRA_FILE_ATTRIBUTE_MAP.items():
+    for col, names in SRA_FILE_ATTRIBUTE_MAP.items():
         value = row.get(col)
         # A blank design_description falls back to the config-built protocol
-        if name == "library_construction_protocol" and is_empty(value):
+        if col == "design_description" and is_empty(value):
             value = protocol
         if is_empty(value):
             continue
         text = _text(value)
         # SRA's controlled vocabulary spells layouts PAIRED / SINGLE
-        if name == "library_layout":
+        if col == "library_layout":
             text = text.upper()
-        ET.SubElement(add_files, "Attribute", name=name).text = text
+        for name in (names,) if isinstance(names, str) else names:
+            ET.SubElement(add_files, "Attribute", name=name).text = text
     for target, spuid in (("BioProject", project_spuid), ("BioSample", biosample_spuid)):
         ref = ET.SubElement(add_files, "AttributeRefId", name=target)
         _spuid(ET.SubElement(ref, "RefId"), namespace, spuid)
@@ -370,6 +410,7 @@ def build_sra_submission_xml(
     if include_bioproject:
         _add_bioproject_action(root, config, project)
 
+    check_biosample_organisms(biosample_df)
     if biosample_df is not None and BIOSAMPLE_ID_COL in biosample_df.columns:
         for _, row in biosample_df.iterrows():
             if not is_empty(row[BIOSAMPLE_ID_COL]):

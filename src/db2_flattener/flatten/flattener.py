@@ -12,9 +12,11 @@ from db2_flattener.flatten.sra_xml import (
     SRA_LIBRARY_KEY_COL,
     bioproject_from_matrix_file_set,
     build_sra_submission_xml,
+    check_biosample_organisms,
     default_release_date,
     format_library_construction_protocol,
     load_sra_submission_config,
+    protocol_template_fields,
     split_sequence_file_set_rows,
     write_sra_submission_xml,
 )
@@ -77,6 +79,7 @@ from db2_flattener.utils import (
     normalize_guide_rna_file_refs,
     numeric_text,
     sanitize_tabular_dataframe,
+    sanitize_tabular_text,
     sort_ontology_term_id_column,
     split_controlled_term_columns,
     strip_author_metadata_column_prefix,
@@ -258,6 +261,24 @@ class DB2Flattener:
         self._refuse_multiome_libraries(main_df)
         self._refuse_atac_libraries(main_df)
 
+        # SRA frames are built before any output is written, so the SRA XML's
+        # one-run-per-SequenceFileSet check below can stop the run up front.
+        # Both sheets key off the same library ids, and building them warns about
+        # unmapped feature types, so they are built once here rather than per sheet.
+        library_ids = self._library_ids(main_df)
+        sra_biosample_df = self.create_sra_biosample_dataframe(main_df, library_ids=library_ids)
+        sequence_file_set_df = self.create_sequence_file_set_dataframe(complete_data)
+        sra_files_df = self.create_sra_files_dataframe(
+            main_df, sequence_file_set_df=sequence_file_set_df, library_ids=library_ids
+        )
+        if sra_xml_context is not None:
+            sra_xml_context["sequence_file_sets"] = sequence_file_set_df
+            # Fail before creating output dirs on a library with no SequenceFileSet,
+            # a set with no files, or a BioSample with no organism; the writer
+            # repeats both checks per set.
+            split_sequence_file_set_rows(sra_files_df, sequence_file_set_df)
+            check_biosample_organisms(sanitize_tabular_dataframe(sra_biosample_df))
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         cro_orders = self._unique_cro_orders(main_df)
         if cro_orders:
@@ -313,16 +334,6 @@ class DB2Flattener:
             self._warn_md5_files_missing_from_geo(complete_data, main_df)
 
         # SRA sheets: chunk by sample_name so each set stays under 4.8 TB of files.
-        # Both sheets key off the same library ids, and building them warns about
-        # unmapped feature types, so they are built once here rather than per sheet.
-        library_ids = self._library_ids(main_df)
-        sra_biosample_df = self.create_sra_biosample_dataframe(main_df, library_ids=library_ids)
-        sequence_file_set_df = self.create_sequence_file_set_dataframe(complete_data)
-        if sra_xml_context is not None:
-            sra_xml_context["sequence_file_sets"] = sequence_file_set_df
-        sra_files_df = self.create_sra_files_dataframe(
-            main_df, sequence_file_set_df=sequence_file_set_df, library_ids=library_ids
-        )
         self._write_sra_chunked_outputs(
             sra_dir, sra_files_df, sra_biosample_df, sra_xml=sra_xml_context
         )
@@ -3948,9 +3959,18 @@ class DB2Flattener:
         print("\n".join(lines))
         raise ValueError("Refusing to flatten: ATAC libraries are not supported")
 
+    @staticmethod
+    def _xml_group_key(group) -> str:
+        """
+        A CRO group id as the SRA XML sees it: the writer sanitizes the sheets
+        before building the XML, so a stray tab or newline becomes a space.
+        """
+        return sanitize_tabular_text(str(group))
+
     def _biosample_spuids(self, main_df) -> dict[str, str]:
         """
-        {CRO group identifier: BioSample SPUID} for the SRA XML.
+        {CRO group identifier: BioSample SPUID} for the SRA XML, keyed by the
+        sanitized group id (_xml_group_key) the XML looks it up by.
 
         The SPUID is the uuid of the group's GEX library, or of its ATAC library
         when the group has no GEX: CRO group names are not unique across orders,
@@ -3972,7 +3992,7 @@ class DB2Flattener:
         for idx, group in groups.items():
             if is_empty(group):
                 continue
-            gex, atac = by_group.setdefault(str(group), (set(), set()))
+            gex, atac = by_group.setdefault(self._xml_group_key(group), (set(), set()))
             uuid = None if uuids is None else uuids.at[idx]
             if is_empty(uuid):
                 continue
@@ -4010,6 +4030,8 @@ class DB2Flattener:
         Fills the config template's {technology} (library_construction_technology
         term name) and {feature_types} (sorted, ', '-joined) from each library's
         MAIN rows. A library on several raw matrix files gives the same values.
+        A library missing a value the template uses (DB2 does not require
+        library_construction_technology) gets it blank, and a warning names it.
         """
 
         def coalesce(field):
@@ -4022,22 +4044,41 @@ class DB2Flattener:
             return {}
         technology = coalesce("library_construction_technology_term_name")
         feature_types = coalesce("feature_types")
+        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
+        used = protocol_template_fields(template)
+        sources = {
+            "technology": "library_construction_technology",
+            "feature_types": "feature_types",
+        }
         protocols = {}
+        missing: dict[str, list[str]] = {}
         for idx, atid in atids.items():
             if is_empty(atid) or atid in protocols:
                 continue
+            types = [] if feature_types is None else to_items(feature_types.at[idx])
             values = {
                 "technology": None if technology is None else technology.at[idx],
-                "feature_types": None
-                if feature_types is None
-                else ", ".join(sorted({str(ft) for ft in to_items(feature_types.at[idx])})),
+                "feature_types": ", ".join(sorted({str(ft) for ft in types if not is_empty(ft)})),
             }
             protocols[atid] = format_library_construction_protocol(template, values)
+            group = None if groups is None else groups.at[idx]
+            label = str(atid) if is_empty(group) else f"{group} ({atid})"
+            for field in used:
+                if is_empty(values.get(field)):
+                    missing.setdefault(sources.get(field, field), []).append(label)
+        for source, labels in missing.items():
+            lines = [
+                f"====WARNING==== {len(labels)} library(ies) have no {source}; their SRA XML "
+                "library_construction_protocol leaves it blank:"
+            ]
+            lines.extend(f"  {label}" for label in labels)
+            print("\n".join(lines))
         return protocols
 
     def _biosample_titles(self, main_df, biosample_spuids) -> dict[str, str]:
         """
-        {CRO group identifier: BioSample <Descriptor><Title>} for the SRA XML.
+        {CRO group identifier: BioSample <Descriptor><Title>} for the SRA XML,
+        keyed, like _biosample_spuids, by the sanitized group id.
 
         The GEO title without its library strategy: '<group>; <summary>; pooled;
         <genetic modification strategy>'. A BioSample spans the group's GEX and
@@ -4052,7 +4093,7 @@ class DB2Flattener:
         if groups is None or uuids is None or not biosample_spuids:
             return {}
         keep = [
-            not is_empty(group) and biosample_spuids.get(str(group)) == uuid
+            not is_empty(group) and biosample_spuids.get(self._xml_group_key(group)) == uuid
             for group, uuid in zip(groups, uuids, strict=True)
         ]
         source_cols = {
@@ -4061,7 +4102,7 @@ class DB2Flattener:
             "genetic_modifications_strategy": "genetic_modifications_strategy",
             EXPERIMENTAL_CONDITION_SUMMARY_COL: EXPERIMENTAL_CONDITION_SUMMARY_COL,
         }
-        frame = pd.DataFrame({"sample_name": groups[keep].astype(str)})
+        frame = pd.DataFrame({"sample_name": groups[keep].map(self._xml_group_key)})
         for col, name in source_cols.items():
             if col in main_df.columns:
                 frame[name] = main_df.loc[keep, col]

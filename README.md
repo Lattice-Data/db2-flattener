@@ -115,8 +115,11 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   set's files. A GEX library with several SequenceFileSets, which is one row in
   `sra_file_setN.tsv`, becomes several runs. Every run of a library has the
   unsuffixed `library_ID` as its `library_name`.
-- Each run's `library_construction_protocol` comes from the config's
-  `sra_run.library_construction_protocol` template, filled per library:
+- Each run's `design_description` and `library_construction_protocol` (the
+  same text under both names: the TSV template asks for the first, NCBI's
+  sample XMLs use the second, and no schema says which the XML route reads)
+  come from the config's `sra_run.library_construction_protocol` template,
+  filled per library:
   `{technology}` (library_construction_technology) and `{feature_types}`. The
   default gives e.g. `10x gene expression flex v1; CRISPR Guide Capture`. A
   non-blank `design_description` in `sra_file_setN.tsv` wins; the TSV column

@@ -11,6 +11,7 @@ from db2_flattener.flatten.sra_xml import (
     bioproject_from_matrix_file_set,
     biosample_package,
     build_sra_submission_xml,
+    check_biosample_organisms,
     default_release_date,
     format_library_construction_protocol,
     load_sra_submission_config,
@@ -166,6 +167,7 @@ def test_sra_files_attributes_and_refs():
         "library_source": "TRANSCRIPTOMIC SINGLE CELL",
         "library_selection": "cDNA",
         "library_layout": "PAIRED",
+        "design_description": "10x 3' v3",
         "library_construction_protocol": "10x 3' v3",
     }
     assert first.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") == "s1-gex-uuid"
@@ -173,9 +175,9 @@ def test_sra_files_attributes_and_refs():
 
     second = build().findall("Action/AddFiles")[1]
     assert len(second.findall("File")) == 2
-    assert "library_construction_protocol" not in {
-        a.get("name") for a in second.findall("Attribute")
-    }
+    second_names = {a.get("name") for a in second.findall("Attribute")}
+    assert "library_construction_protocol" not in second_names
+    assert "design_description" not in second_names
 
 
 def test_default_release_date_is_one_year_out():
@@ -252,6 +254,9 @@ def test_config_protocol_template_defaults_and_rejects_unknown_fields(tmp_path):
         ({"feature_types": "Gene Expression"}, "Gene Expression"),
         ({"technology": "10x flex v1"}, "10x flex v1"),
         ({}, ""),
+        # NaN (pandas' fill for a missing cell) and pd.NA are blank, not "nan"
+        ({"technology": float("nan"), "feature_types": "Gene Expression"}, "Gene Expression"),
+        ({"technology": pd.NA, "feature_types": "Gene Expression"}, "Gene Expression"),
     ],
 )
 def test_format_protocol_drops_separators_of_missing_values(values, expected):
@@ -269,12 +274,12 @@ def test_design_description_wins_over_protocol():
         biosample_spuids=BIOSAMPLE_SPUIDS,
         library_protocols={"/libs/s1/": "from config", "/libs/s2/": "from config"},
     ).getroot()
-    protocols = [
-        run.findtext("Attribute[@name='library_construction_protocol']")
-        for run in root.findall("Action/AddFiles")
-    ]
-    # S1 has a design_description, S2's is blank
-    assert protocols == ["10x 3' v3", "from config"]
+    for name in ("design_description", "library_construction_protocol"):
+        protocols = [
+            run.findtext(f"Attribute[@name='{name}']") for run in root.findall("Action/AddFiles")
+        ]
+        # S1 has a design_description, S2's is blank
+        assert protocols == ["10x 3' v3", "from config"]
 
 
 def test_library_construction_protocols_per_library():
@@ -305,7 +310,7 @@ def test_library_construction_protocols_per_library():
 
 def test_biosample_needs_organism():
     bio = biosample_df().assign(**{"*organism": ["Homo sapiens", None]})
-    with pytest.raises(ValueError, match="S2 has no organism"):
+    with pytest.raises(ValueError, match="1 BioSample\\(s\\) have no organism.*: S2$"):
         build_sra_submission_xml(
             bio,
             files_df(),
@@ -493,13 +498,15 @@ def test_xml_has_one_run_per_sequence_file_set(tmp_path):
 
     runs = ET.parse(tmp_path / "set1" / "submission.xml").getroot().findall("Action/AddFiles")
     assert [run.findtext("Identifier/SPUID") for run in runs] == ["g1", "g2", "c1", "c2"]
-    # design_description is blank in the TSV, so the config-built protocol is used
-    assert [run.findtext("Attribute[@name='library_construction_protocol']") for run in runs] == [
-        "10x flex v1; Gene Expression",
-        "10x flex v1; Gene Expression",
-        "10x flex v1; CRISPR Guide Capture",
-        "10x flex v1; CRISPR Guide Capture",
-    ]
+    # design_description is blank in the TSV, so the config-built protocol is used,
+    # under both attribute names
+    for name in ("design_description", "library_construction_protocol"):
+        assert [run.findtext(f"Attribute[@name='{name}']") for run in runs] == [
+            "10x flex v1; Gene Expression",
+            "10x flex v1; Gene Expression",
+            "10x flex v1; CRISPR Guide Capture",
+            "10x flex v1; CRISPR Guide Capture",
+        ]
     assert [run.findtext("Attribute[@name='library_name']") for run in runs] == [
         "S1_GEX",
         "S1_GEX",
@@ -614,3 +621,172 @@ def test_biosample_title_is_geo_title_without_library_strategy():
         "G1": "G1; treated; pooled; CRISPR interference screen",
         "G2": "G2",
     }
+
+
+def test_biosample_maps_use_the_sanitized_group_id_the_xml_looks_up(tmp_path):
+    """A pasted tab in a CRO group id: the writer turns it into a space before the XML."""
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            {
+                **library_row("G\t1", "g1-gex", ["Gene Expression"]),
+                "raw_file_sample_uuids": "s1; s2",
+            }
+        ]
+    )
+    spuids = flattener._biosample_spuids(main_df)
+    titles = flattener._biosample_titles(main_df, spuids)
+    assert spuids == {"G 1": "g1-gex"}
+    assert titles == {"G 1": "G 1; pooled"}
+
+    files = pd.DataFrame(
+        {
+            "sample_name": ["G\t1"],
+            "library_ID": ["G\t1_GEX"],
+            "file_size": [10],
+            "_sequence_file_set_uuids": [["set-1"]],
+        }
+    )
+    bio = pd.DataFrame({"sample_name": ["G\t1"], "*organism": ["Homo sapiens"]})
+    sra_xml = {
+        "config": config(),
+        "project": PROJECT,
+        "release_date": RELEASE,
+        "s3_bucket": "b",
+        "s3_prefix": "p",
+        "biosample_spuids": spuids,
+        "biosample_titles": titles,
+        "sequence_file_sets": pd.DataFrame(
+            {"sequence_file_set_uuid": ["set-1"], "filename": ["g1_R1.fastq.gz"]}
+        ),
+    }
+    flattener._write_sra_chunked_outputs(tmp_path, files, bio, sra_xml=sra_xml)
+
+    root = ET.parse(tmp_path / "set1" / "submission.xml").getroot()
+    biosample = root.find("Action/AddData/Data/XmlContent/BioSample")
+    assert biosample.findtext("SampleId/SPUID") == "g1-gex"
+    assert biosample.findtext("Descriptor/Title") == "G 1; pooled"
+    run = root.find("Action/AddFiles")
+    assert run.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") == "g1-gex"
+
+
+def test_flatten_stops_before_writing_when_a_library_has_no_sequence_file_set(
+    tmp_path, monkeypatch
+):
+    """The one-run-per-SequenceFileSet check runs before any output folder exists."""
+    monkeypatch.chdir(tmp_path)
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    flattener.gatherer = type(
+        "G",
+        (),
+        {
+            "gather_complete_library_data": lambda self, u: {
+                "matrix_file_set": {"uuid": "mfs", "submitter_comment": "T", "description": "D"}
+            }
+        },
+    )()
+    for check in (
+        "_enforce_no_deleted_objects",
+        "_enforce_unique_geo_file_names",
+        "_validate_genetic_modification_aliases",
+        "_print_audit_category_counts",
+        "_enforce_audit_policy",
+        "_refuse_multiome_libraries",
+        "_refuse_atac_libraries",
+    ):
+        setattr(flattener, check, lambda *a, **k: None)
+    flattener._collect_audit_category_counts = lambda data: {}
+    main_df = pd.DataFrame([library_row("S1", "s1-gex", ["Gene Expression"])])
+    flattener.create_dataframe = lambda data: (main_df, None)
+    flattener.create_sra_biosample_dataframe = lambda df, library_ids=None: pd.DataFrame(
+        {"sample_name": ["S1"], "*organism": ["Homo sapiens"]}
+    )
+    flattener.create_sequence_file_set_dataframe = lambda data: pd.DataFrame()
+    flattener.create_sra_files_dataframe = lambda df, **k: pd.DataFrame(
+        {"sample_name": ["S1"], "library_ID": ["S1_GEX"], "_sequence_file_set_uuids": [[]]}
+    )
+
+    with pytest.raises(ValueError, match="S1_GEX: no SequenceFileSet"):
+        flattener.flatten_matrix_file_set("u", biohub_version="v1", sra_xml=True, s3_prefix="p")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_library_without_technology_gets_blank_protocol_part_and_a_warning(capsys):
+    """DB2 does not require library_construction_technology; pandas fills the gap with NaN."""
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    tech = "droplet_based_libraries_library_construction_technology_term_name"
+    main_df = pd.DataFrame(
+        [
+            {**library_row("G1", "g1-gex", ["Gene Expression"]), tech: "10x flex v1"},
+            library_row("G2", "g2-gex", ["Gene Expression"]),
+        ]
+    )
+    assert pd.isna(main_df.at[1, tech])
+    protocols = flattener._library_construction_protocols(main_df, "{technology}; {feature_types}")
+    assert protocols == {
+        "/droplet_based_libraries/g1-gex/": "10x flex v1; Gene Expression",
+        "/droplet_based_libraries/g2-gex/": "Gene Expression",
+    }
+    out = capsys.readouterr().out
+    assert "1 library(ies) have no library_construction_technology" in out
+    assert "G2 (/droplet_based_libraries/g2-gex/)" in out
+    assert "G1 (" not in out
+
+
+def test_no_warning_for_a_field_the_template_does_not_use(capsys):
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame([library_row("G1", "g1-gex", ["Gene Expression"])])
+    assert flattener._library_construction_protocols(main_df, "{feature_types}") == {
+        "/droplet_based_libraries/g1-gex/": "Gene Expression"
+    }
+    assert "WARNING" not in capsys.readouterr().out
+
+
+def test_check_biosample_organisms_names_every_missing_one():
+    bio = pd.DataFrame(
+        {"sample_name": ["S1", "S2", "S3", None], "*organism": ["Homo sapiens", None, "", None]}
+    )
+    with pytest.raises(ValueError, match="2 BioSample\\(s\\) have no organism.*: S2, S3$"):
+        check_biosample_organisms(bio)
+    check_biosample_organisms(bio.iloc[:1])
+
+
+def test_flatten_stops_before_writing_when_a_biosample_has_no_organism(tmp_path, monkeypatch):
+    """The organism check runs before any output folder exists."""
+    monkeypatch.chdir(tmp_path)
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    flattener.gatherer = type(
+        "G",
+        (),
+        {
+            "gather_complete_library_data": lambda self, u: {
+                "matrix_file_set": {"uuid": "mfs", "submitter_comment": "T", "description": "D"}
+            }
+        },
+    )()
+    for check in (
+        "_enforce_no_deleted_objects",
+        "_enforce_unique_geo_file_names",
+        "_validate_genetic_modification_aliases",
+        "_print_audit_category_counts",
+        "_enforce_audit_policy",
+        "_refuse_multiome_libraries",
+        "_refuse_atac_libraries",
+    ):
+        setattr(flattener, check, lambda *a, **k: None)
+    flattener._collect_audit_category_counts = lambda data: {}
+    main_df = pd.DataFrame([library_row("S1", "s1-gex", ["Gene Expression"])])
+    flattener.create_dataframe = lambda data: (main_df, None)
+    flattener.create_sra_biosample_dataframe = lambda df, library_ids=None: pd.DataFrame(
+        {"sample_name": ["S1"], "*organism": [None]}
+    )
+    flattener.create_sequence_file_set_dataframe = lambda data: pd.DataFrame(
+        {"sequence_file_set_uuid": ["set-1"], "filename": ["s1_R1.fastq.gz"]}
+    )
+    flattener.create_sra_files_dataframe = lambda df, **k: pd.DataFrame(
+        {"sample_name": ["S1"], "library_ID": ["S1_GEX"], "_sequence_file_set_uuids": [["set-1"]]}
+    )
+
+    with pytest.raises(ValueError, match="have no organism.*: S1$"):
+        flattener.flatten_matrix_file_set("u", biohub_version="v1", sra_xml=True, s3_prefix="p")
+    assert list(tmp_path.iterdir()) == []
