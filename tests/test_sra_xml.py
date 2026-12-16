@@ -12,6 +12,7 @@ from db2_flattener.flatten.sra_xml import (
     biosample_package,
     build_sra_submission_xml,
     default_release_date,
+    format_library_construction_protocol,
     load_sra_submission_config,
     s3_cloud_url,
     split_sequence_file_set_rows,
@@ -69,6 +70,7 @@ def build(include_bioproject=True):
         release_date=RELEASE,
         s3_prefix="orders/AN1/fastq",
         biosample_spuids=BIOSAMPLE_SPUIDS,
+        biosample_titles={"S1": "S1; pooled; CRISPR interference screen"},
         include_bioproject=include_bioproject,
     ).getroot()
 
@@ -108,6 +110,8 @@ def test_bioproject_title_and_description():
     assert project.find("ProjectID/SPUID").get("spuid_namespace") == "Lattice"
     assert project.findtext("Descriptor/Title") == "Liver CRISPRi screen"
     assert project.findtext("Descriptor/Description/p") == "Mouse liver."
+    data_type = "ProjectType/ProjectTypeSubmission/IntendedDataTypeSet/DataType"
+    assert project.findtext(data_type) == "raw sequence reads"
 
 
 def test_later_sets_reference_bioproject_without_creating_it():
@@ -122,6 +126,15 @@ def test_biosample_package_attributes_and_identifier():
     samples = build().findall("Action/AddData[@target_db='BioSample']")
     human = samples[0].find("Data/XmlContent/BioSample")
     assert human.findtext("SampleId/SPUID") == "s1-gex-uuid"
+    assert human.findtext("Descriptor/Title") == "S1; pooled; CRISPR interference screen"
+    # biosample.xsd order
+    assert [child.tag for child in human] == [
+        "SampleId",
+        "Descriptor",
+        "Organism",
+        "Package",
+        "Attributes",
+    ]
     assert human.findtext("Organism/OrganismName") == "Homo sapiens"
     assert human.findtext("Package") == "Human.1.0"
     attrs = {a.get("attribute_name"): a.text for a in human.findall("Attributes/Attribute")}
@@ -130,6 +143,8 @@ def test_biosample_package_attributes_and_identifier():
 
     mouse = samples[1].find("Data/XmlContent/BioSample")
     assert mouse.findtext("Package") == "Model.organism.animal.1.0"
+    # no title given: the group name
+    assert mouse.findtext("Descriptor/Title") == "S2"
     # empty cells are left out rather than written blank
     assert "tissue" not in {a.get("attribute_name") for a in mouse.findall("Attributes/Attribute")}
 
@@ -192,6 +207,114 @@ def test_config_override_and_missing_keys(tmp_path):
     path.write_text("organization:\n  name: Org\n")
     with pytest.raises(ValueError, match="organization.contact"):
         load_sra_submission_config(path)
+
+
+def test_config_data_type_must_be_one_ncbi_accepts(tmp_path):
+    path = tmp_path / "sra.yaml"
+    base = (
+        "organization:\n  name: Org\n  contact: a@b.org\n  first: A\n  last: B\n"
+        "spuid_namespace: NS\n"
+    )
+    path.write_text(base)
+    assert load_sra_submission_config(path)["bioproject"]["data_type"] == "raw sequence reads"
+    path.write_text(base + "bioproject:\n  data_type: transcriptome\n")
+    assert load_sra_submission_config(path)["bioproject"]["data_type"] == "transcriptome"
+    path.write_text(base + "bioproject:\n  data_type: transcriptome or gene expression\n")
+    with pytest.raises(ValueError, match="not one NCBI accepts"):
+        load_sra_submission_config(path)
+
+
+def test_config_protocol_template_defaults_and_rejects_unknown_fields(tmp_path):
+    path = tmp_path / "sra.yaml"
+    base = (
+        "organization:\n  name: Org\n  contact: a@b.org\n  first: A\n  last: B\n"
+        "spuid_namespace: NS\n"
+    )
+    path.write_text(base)
+    template = load_sra_submission_config(path)["sra_run"]["library_construction_protocol"]
+    assert template == "{technology}; {feature_types}"
+    path.write_text(base + "sra_run:\n  library_construction_protocol: '{technology}'\n")
+    assert load_sra_submission_config(path)["sra_run"]["library_construction_protocol"] == (
+        "{technology}"
+    )
+    path.write_text(base + "sra_run:\n  library_construction_protocol: '{chemistry}'\n")
+    with pytest.raises(ValueError, match="can only use"):
+        load_sra_submission_config(path)
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (
+            {"technology": "10x flex v1", "feature_types": "Gene Expression"},
+            "10x flex v1; Gene Expression",
+        ),
+        ({"feature_types": "Gene Expression"}, "Gene Expression"),
+        ({"technology": "10x flex v1"}, "10x flex v1"),
+        ({}, ""),
+    ],
+)
+def test_format_protocol_drops_separators_of_missing_values(values, expected):
+    assert format_library_construction_protocol("{technology}; {feature_types}", values) == expected
+
+
+def test_design_description_wins_over_protocol():
+    root = build_sra_submission_xml(
+        biosample_df(),
+        files_df().assign(_library_atid=["/libs/s1/", "/libs/s2/"]),
+        config=config(),
+        project=PROJECT,
+        release_date=RELEASE,
+        s3_prefix="p",
+        biosample_spuids=BIOSAMPLE_SPUIDS,
+        library_protocols={"/libs/s1/": "from config", "/libs/s2/": "from config"},
+    ).getroot()
+    protocols = [
+        run.findtext("Attribute[@name='library_construction_protocol']")
+        for run in root.findall("Action/AddFiles")
+    ]
+    # S1 has a design_description, S2's is blank
+    assert protocols == ["10x 3' v3", "from config"]
+
+
+def test_library_construction_protocols_per_library():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            {
+                **library_row("G1", "g1-gex", ["Gene Expression"]),
+                "droplet_based_libraries_library_construction_technology_term_name": "10x flex v1",
+            },
+            # same library on a second raw matrix file
+            {
+                **library_row("G1", "g1-gex", ["Gene Expression"]),
+                "droplet_based_libraries_library_construction_technology_term_name": "10x flex v1",
+            },
+            {
+                **library_row("G1", "g1-cri", ["CRISPR Guide Capture"]),
+                "droplet_based_libraries_library_construction_technology_term_name": "10x flex v1",
+            },
+        ]
+    )
+    protocols = flattener._library_construction_protocols(main_df, "{technology}; {feature_types}")
+    assert protocols == {
+        "/droplet_based_libraries/g1-gex/": "10x flex v1; Gene Expression",
+        "/droplet_based_libraries/g1-cri/": "10x flex v1; CRISPR Guide Capture",
+    }
+
+
+def test_biosample_needs_organism():
+    bio = biosample_df().assign(**{"*organism": ["Homo sapiens", None]})
+    with pytest.raises(ValueError, match="S2 has no organism"):
+        build_sra_submission_xml(
+            bio,
+            files_df(),
+            config=config(),
+            project=PROJECT,
+            release_date=RELEASE,
+            s3_prefix="p",
+            biosample_spuids=BIOSAMPLE_SPUIDS,
+        )
 
 
 def test_write_sra_chunked_outputs_writes_xml_per_set(tmp_path):
@@ -303,6 +426,7 @@ def sequence_file_sets():
                 "cri2_R2.fastq.gz",
             ],
             "filename3": ["gex1_I1.fastq.gz", None, None, None],
+            "library_@id": ["/libs/gex/", "/libs/gex/", "/libs/cri/", "/libs/cri/"],
         }
     )
 
@@ -310,6 +434,7 @@ def sequence_file_sets():
 def test_split_gives_each_sequence_file_set_its_own_row():
     runs = split_sequence_file_set_rows(crispr_split_files(), sequence_file_sets())
     assert list(runs["_sequence_file_set_uuid"]) == ["g1", "g2", "c1", "c2"]
+    assert list(runs["_library_atid"]) == ["/libs/gex/", "/libs/gex/", "/libs/cri/", "/libs/cri/"]
     # library_ID is the unsuffixed library on every set's row
     assert list(runs["library_ID"]) == ["S1_GEX", "S1_GEX", "S1_CRI", "S1_CRI"]
     g1, g2 = runs.iloc[0], runs.iloc[1]
@@ -351,6 +476,10 @@ def test_xml_has_one_run_per_sequence_file_set(tmp_path):
         "s3_prefix": "p",
         "biosample_spuids": {"S1": "gex-uuid"},
         "sequence_file_sets": sequence_file_sets(),
+        "library_protocols": {
+            "/libs/gex/": "10x flex v1; Gene Expression",
+            "/libs/cri/": "10x flex v1; CRISPR Guide Capture",
+        },
     }
     bio = pd.DataFrame({"sample_name": ["S1"], "*organism": ["Homo sapiens"]})
     flattener._write_sra_chunked_outputs(tmp_path, crispr_split_files(), bio, sra_xml=sra_xml)
@@ -364,6 +493,13 @@ def test_xml_has_one_run_per_sequence_file_set(tmp_path):
 
     runs = ET.parse(tmp_path / "set1" / "submission.xml").getroot().findall("Action/AddFiles")
     assert [run.findtext("Identifier/SPUID") for run in runs] == ["g1", "g2", "c1", "c2"]
+    # design_description is blank in the TSV, so the config-built protocol is used
+    assert [run.findtext("Attribute[@name='library_construction_protocol']") for run in runs] == [
+        "10x flex v1; Gene Expression",
+        "10x flex v1; Gene Expression",
+        "10x flex v1; CRISPR Guide Capture",
+        "10x flex v1; CRISPR Guide Capture",
+    ]
     assert [run.findtext("Attribute[@name='library_name']") for run in runs] == [
         "S1_GEX",
         "S1_GEX",
@@ -450,3 +586,31 @@ def test_biosample_spuid_refuses_ambiguous_or_missing_groups(rows, problem, caps
     with pytest.raises(ValueError, match="BioSample SPUID"):
         flattener._biosample_spuids(pd.DataFrame(rows))
     assert problem in capsys.readouterr().out
+
+
+def test_biosample_title_is_geo_title_without_library_strategy():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            {
+                **library_row("G1", "g1-cri", ["CRISPR Guide Capture"]),
+                "raw_file_sample_uuids": "s1; s2",
+                "genetic_modifications_strategy": "interference screen",
+            },
+            {
+                **library_row("G1", "g1-gex", ["Gene Expression"]),
+                "raw_file_sample_uuids": "s1; s2",
+                "genetic_modifications_strategy": "interference screen",
+                "experimental_conditions_summary": "treated",
+            },
+            {
+                **library_row("G2", "g2-gex", ["Gene Expression"]),
+                "raw_file_sample_uuids": "s3",
+            },
+        ]
+    )
+    spuids = flattener._biosample_spuids(main_df)
+    assert flattener._biosample_titles(main_df, spuids) == {
+        "G1": "G1; treated; pooled; CRISPR interference screen",
+        "G2": "G2",
+    }

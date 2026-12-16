@@ -18,7 +18,12 @@
   the bucket defaults to `submissions-bcp-sra`. Each SequenceFileSet is one run
   in the XML, with only its own files. SPUIDs are uuids so they are unique
   across orders: a run's is its SequenceFileSet uuid, a BioSample's is its CRO
-  group's GEX library uuid (ATAC when the group has no GEX).
+  group's GEX library uuid (ATAC when the group has no GEX). The BioSample title
+  is the GEO title without the library strategy, and the BioProject `DataType`
+  is `raw sequence reads`, checked against NCBI's allowed values. Each run's
+  `library_construction_protocol` is built from the config's
+  `sra_run.library_construction_protocol` template (`{technology}; {feature_types}`
+  by default); the TSV's `design_description` stays blank.
 
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.

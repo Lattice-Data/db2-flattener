@@ -100,7 +100,11 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
 - The BioProject title is the MatrixFileSet's `submitter_comment`, and its
   description is the MatrixFileSet's `description`. The run stops before
   writing any output if either is empty. Set 1 creates the BioProject, and later
-  sets point to it by SPUID (the MatrixFileSet uuid).
+  sets point to it by SPUID (the MatrixFileSet uuid). Its `DataType` is
+  `raw sequence reads`, which fits every library type; each run's
+  `library_strategy`, `library_source` and `library_selection` say what that
+  run's reads are. `bioproject.data_type` in the config can change it, but only
+  to a value NCBI's `bioproject.xsd` accepts.
 - `<Hold release_date>` is one year from the run date. Use `--sra-release-date
   YYYY-MM-DD` (it must be after today) to pick a different date.
 - Each SRA file is listed as `<File cloud_url="s3://{bucket}/{prefix}/{filename}">`
@@ -111,6 +115,12 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   set's files. A GEX library with several SequenceFileSets, which is one row in
   `sra_file_setN.tsv`, becomes several runs. Every run of a library has the
   unsuffixed `library_ID` as its `library_name`.
+- Each run's `library_construction_protocol` comes from the config's
+  `sra_run.library_construction_protocol` template, filled per library:
+  `{technology}` (library_construction_technology) and `{feature_types}`. The
+  default gives e.g. `10x gene expression flex v1; CRISPR Guide Capture`. A
+  non-blank `design_description` in `sra_file_setN.tsv` wins; the TSV column
+  itself stays blank.
 - SPUIDs are uuids, so they stay unique across orders: each run's is its
   SequenceFileSet's uuid, and each BioSample's is the uuid of its CRO group's
   GEX library (or ATAC library when the group has no GEX). Runs point to their
@@ -119,8 +129,12 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   group has more than one GEX (or ATAC) library, or neither. The XML step also
   stops if a library row has no SequenceFileSet, or a set has no files.
 - The BioSample package is `Human.1.0` for Homo sapiens and
-  `Model.organism.animal.1.0` for everything else. Every other non-empty
-  biosample column becomes an attribute, with the leading `*` dropped.
+  `Model.organism.animal.1.0` for everything else. Its `<Descriptor><Title>` is
+  the GEO title without the library strategy, e.g.
+  `cohort1_batch2_1; pooled; CRISPR interference screen`, since one BioSample
+  covers its group's GEX and CRISPR runs. Every other non-empty biosample
+  column becomes an attribute, with the leading `*` dropped. A BioSample with
+  no organism stops the run.
 
 Layout:
 

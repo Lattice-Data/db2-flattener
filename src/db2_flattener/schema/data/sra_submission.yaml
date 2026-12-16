@@ -10,7 +10,16 @@ organization:
 spuid_namespace: Lattice
 
 # <ProjectTypeSubmission sample_scope> and <IntendedDataTypeSet><DataType>
-# on the BioProject.
+# on the BioProject. data_type must be one of bioproject.xsd's values
+# (BIOPROJECT_DATA_TYPES in sra_xml.py). "raw sequence reads" covers every
+# library type; each SRA run's library_strategy/source/selection says which.
 bioproject:
   sample_scope: eMultiisolate
-  data_type: transcriptome or gene expression
+  data_type: raw sequence reads
+
+# Each SRA run's library_construction_protocol (XML only; the TSV's
+# design_description stays blank). Placeholders, filled per library:
+#   {technology}     library_construction_technology, e.g. 10x gene expression flex v1
+#   {feature_types}  feature_types, e.g. Gene Expression or CRISPR Guide Capture
+sra_run:
+  library_construction_protocol: "{technology}; {feature_types}"

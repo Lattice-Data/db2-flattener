@@ -43,12 +43,42 @@ SRA_FILE_ATTRIBUTE_MAP = {
     "design_description": "library_construction_protocol",
 }
 SRA_FILE_DATA_TYPE = "sra-run-fastq"
+# bioproject.xsd's IntendedDataTypeSet/DataType values; NCBI rejects anything else.
+# The default, "raw sequence reads", fits every library type (GEX, CRISPR, ATAC,
+# multiplexing); each run's library_strategy/source/selection says which it is.
+BIOPROJECT_DATA_TYPES = (
+    "genome sequencing",
+    "raw sequence reads",
+    "genome sequencing and assembly",
+    "metagenome",
+    "metagenomic assembly",
+    "assembly",
+    "transcriptome",
+    "proteomic",
+    "map",
+    "clone ends",
+    "targeted loci",
+    "targeted loci cultured",
+    "targeted loci environmental",
+    "random survey",
+    "exome",
+    "variation",
+    "epigenomics",
+    "phenotype or genotype",
+    "other",
+)
+DEFAULT_BIOPROJECT_DATA_TYPE = "raw sequence reads"
 DEFAULT_S3_BUCKET = "submissions-bcp-sra"
 FILENAME_COL_RE = re.compile(r"^filename(\d*)$")
 # Hidden SRA_FILE column: the library_ID before CRISPR's .1, .2, … per-set suffix
 SRA_LIBRARY_KEY_COL = "_sra_library_id"
 # Column split_sequence_file_set_rows adds: the run's SequenceFileSet uuid, its SPUID
 SRA_SEQUENCE_FILE_SET_UUID_COL = "_sequence_file_set_uuid"
+# Column split_sequence_file_set_rows adds: the set's library @id
+SRA_LIBRARY_ATID_COL = "_library_atid"
+# sra_run.library_construction_protocol placeholders, filled per library
+PROTOCOL_FIELDS = ("technology", "feature_types")
+DEFAULT_LIBRARY_CONSTRUCTION_PROTOCOL = "{technology}; {feature_types}"
 
 
 def load_sra_submission_config(path=None) -> dict:
@@ -66,8 +96,37 @@ def load_sra_submission_config(path=None) -> dict:
         missing.append("spuid_namespace")
     if missing:
         raise ValueError(f"SRA submission config {config_path} is missing: {', '.join(missing)}")
-    config.setdefault("bioproject", {})
+    bioproject = config.setdefault("bioproject", {})
+    data_type = bioproject.setdefault("data_type", DEFAULT_BIOPROJECT_DATA_TYPE)
+    if data_type not in BIOPROJECT_DATA_TYPES:
+        raise ValueError(
+            f"SRA submission config {config_path}: bioproject.data_type {data_type!r} is not "
+            f"one NCBI accepts: {', '.join(BIOPROJECT_DATA_TYPES)}"
+        )
+    sra_run = config.get("sra_run") or {}
+    config["sra_run"] = sra_run
+    template = sra_run.setdefault(
+        "library_construction_protocol", DEFAULT_LIBRARY_CONSTRUCTION_PROTOCOL
+    )
+    try:
+        format_library_construction_protocol(template, {})
+    except (KeyError, IndexError, ValueError) as err:
+        raise ValueError(
+            f"SRA submission config {config_path}: sra_run.library_construction_protocol "
+            f"{template!r} can only use {{{'}, {'.join(PROTOCOL_FIELDS)}}}: {err}"
+        ) from None
     return config
+
+
+def format_library_construction_protocol(template, values: dict) -> str:
+    """
+    Fill template's {technology} / {feature_types} from values (missing ones
+    blank), dropping separators an empty value leaves at either end.
+    """
+    if is_empty(template):
+        return ""
+    filled = {field: _text(values.get(field) or "") for field in PROTOCOL_FIELDS}
+    return str(template).format(**filled).strip(" ;,")
 
 
 def default_release_date(today: date | None = None) -> date:
@@ -135,7 +194,9 @@ def split_sequence_file_set_rows(
         set_filename_cols = _filename_columns(sequence_file_set_df.columns)
         for _, set_row in sequence_file_set_df.iterrows():
             names = [set_row[col] for col in set_filename_cols if not is_empty(set_row[col])]
-            sets_by_uuid.setdefault(set_row["sequence_file_set_uuid"], names)
+            sets_by_uuid.setdefault(
+                set_row["sequence_file_set_uuid"], (names, set_row.get("library_@id"))
+            )
 
     filename_cols = _filename_columns(files_df.columns)
     rows, seen, problems = [], set(), []
@@ -150,7 +211,7 @@ def split_sequence_file_set_rows(
             if set_uuid in seen:
                 continue
             seen.add(set_uuid)
-            names = sets_by_uuid.get(set_uuid)
+            names, library_atid = sets_by_uuid.get(set_uuid, ([], None))
             if not names:
                 problems.append(f"{library_id}: SequenceFileSet {set_uuid} has no files")
                 continue
@@ -160,6 +221,7 @@ def split_sequence_file_set_rows(
             if SRA_LIBRARY_KEY_COL in row.index and not is_empty(row[SRA_LIBRARY_KEY_COL]):
                 run["library_ID"] = row[SRA_LIBRARY_KEY_COL]
             run[SRA_SEQUENCE_FILE_SET_UUID_COL] = set_uuid
+            run[SRA_LIBRARY_ATID_COL] = library_atid
             rows.append(run)
     if problems:
         raise ValueError(
@@ -199,7 +261,7 @@ def _add_bioproject_action(root, config, project):
         sample_scope=bp_cfg.get("sample_scope", "eMultiisolate"),
     )
     ET.SubElement(ET.SubElement(submission, "IntendedDataTypeSet"), "DataType").text = bp_cfg.get(
-        "data_type", "transcriptome or gene expression"
+        "data_type", DEFAULT_BIOPROJECT_DATA_TYPE
     )
     _identifier(add_data, namespace, project["spuid"])
 
@@ -211,15 +273,19 @@ def _biosample_spuid(biosample_spuids: dict, sample_name):
     return spuid
 
 
-def _add_biosample_action(root, namespace, row: pd.Series, spuid):
+def _add_biosample_action(root, namespace, row: pd.Series, spuid, title=None):
     sample_name = row[BIOSAMPLE_ID_COL]
     organism = row.get(BIOSAMPLE_ORGANISM_COL)
     add_data = ET.SubElement(ET.SubElement(root, "Action"), "AddData", target_db="BioSample")
     content = ET.SubElement(ET.SubElement(add_data, "Data", content_type="XML"), "XmlContent")
     biosample = ET.SubElement(content, "BioSample", schema_version="2.0")
+    if is_empty(organism):
+        raise ValueError(f"SRA XML BioSample {sample_name} has no organism, which NCBI requires")
+    # biosample.xsd order: SampleId, Descriptor, Organism, Package, Attributes
     _spuid(ET.SubElement(biosample, "SampleId"), namespace, spuid)
-    if not is_empty(organism):
-        ET.SubElement(ET.SubElement(biosample, "Organism"), "OrganismName").text = _text(organism)
+    title = sample_name if is_empty(title) else title
+    ET.SubElement(ET.SubElement(biosample, "Descriptor"), "Title").text = _text(title)
+    ET.SubElement(ET.SubElement(biosample, "Organism"), "OrganismName").text = _text(organism)
     ET.SubElement(biosample, "Package").text = biosample_package(organism)
     attributes = ET.SubElement(biosample, "Attributes")
     # The SPUID is a uuid, so the readable CRO group name goes in as sample_name
@@ -232,7 +298,14 @@ def _add_biosample_action(root, namespace, row: pd.Series, spuid):
 
 
 def _add_files_action(
-    root, namespace, project_spuid, biosample_spuid, row: pd.Series, filename_cols, s3_location
+    root,
+    namespace,
+    project_spuid,
+    biosample_spuid,
+    row: pd.Series,
+    filename_cols,
+    s3_location,
+    protocol=None,
 ):
     run_spuid = row.get(SRA_SEQUENCE_FILE_SET_UUID_COL)
     if is_empty(run_spuid):
@@ -246,6 +319,9 @@ def _add_files_action(
         ET.SubElement(file_el, "DataType").text = SRA_FILE_DATA_TYPE
     for col, name in SRA_FILE_ATTRIBUTE_MAP.items():
         value = row.get(col)
+        # A blank design_description falls back to the config-built protocol
+        if name == "library_construction_protocol" and is_empty(value):
+            value = protocol
         if is_empty(value):
             continue
         text = _text(value)
@@ -268,6 +344,8 @@ def build_sra_submission_xml(
     release_date: date,
     s3_prefix: str,
     biosample_spuids: dict,
+    biosample_titles: dict | None = None,
+    library_protocols: dict | None = None,
     s3_bucket: str = DEFAULT_S3_BUCKET,
     include_bioproject: bool = True,
 ) -> ET.ElementTree:
@@ -279,7 +357,10 @@ def build_sra_submission_xml(
     biosample_spuids maps each sample_name (CRO group) to its BioSample SPUID,
     the group's GEX library uuid (ATAC without GEX). files_df has one row per
     run, as split_sequence_file_set_rows makes it, and each run's SPUID is its
-    SequenceFileSet uuid. A missing one raises.
+    SequenceFileSet uuid. A missing one raises. biosample_titles maps each
+    sample_name to its <Descriptor><Title>; a group without one uses its name.
+    library_protocols maps a library @id (SRA_LIBRARY_ATID_COL) to the run's
+    library_construction_protocol, used where design_description is blank.
     Each SRA file is a <File cloud_url="s3://{s3_bucket}/{s3_prefix}/{filename}">.
     """
     namespace = config["spuid_namespace"]
@@ -293,7 +374,8 @@ def build_sra_submission_xml(
         for _, row in biosample_df.iterrows():
             if not is_empty(row[BIOSAMPLE_ID_COL]):
                 spuid = _biosample_spuid(biosample_spuids, row[BIOSAMPLE_ID_COL])
-                _add_biosample_action(root, namespace, row, spuid)
+                title = (biosample_titles or {}).get(row[BIOSAMPLE_ID_COL])
+                _add_biosample_action(root, namespace, row, spuid, title)
 
     if files_df is not None and "library_ID" in files_df.columns:
         filename_cols = _filename_columns(files_df.columns)
@@ -307,6 +389,7 @@ def build_sra_submission_xml(
                     row,
                     filename_cols,
                     (s3_bucket, s3_prefix),
+                    protocol=(library_protocols or {}).get(row.get(SRA_LIBRARY_ATID_COL)),
                 )
 
     tree = ET.ElementTree(root)

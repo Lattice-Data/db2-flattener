@@ -13,6 +13,7 @@ from db2_flattener.flatten.sra_xml import (
     bioproject_from_matrix_file_set,
     build_sra_submission_xml,
     default_release_date,
+    format_library_construction_protocol,
     load_sra_submission_config,
     split_sequence_file_set_rows,
     write_sra_submission_xml,
@@ -244,8 +245,14 @@ class DB2Flattener:
                 "config": load_sra_submission_config(sra_xml_config),
                 "project": bioproject_from_matrix_file_set(complete_data.get("matrix_file_set")),
                 "release_date": sra_release_date or default_release_date(),
-                "biosample_spuids": self._biosample_spuids(main_df),
             }
+            spuids = self._biosample_spuids(main_df)
+            sra_xml_context["biosample_spuids"] = spuids
+            sra_xml_context["biosample_titles"] = self._biosample_titles(main_df, spuids)
+            sra_xml_context["library_protocols"] = self._library_construction_protocols(
+                main_df,
+                sra_xml_context["config"]["sra_run"]["library_construction_protocol"],
+            )
 
         # Fail before creating output dirs on libraries the GEO sheet can't represent.
         self._refuse_multiome_libraries(main_df)
@@ -1909,6 +1916,8 @@ class DB2Flattener:
                     s3_bucket=sra_xml["s3_bucket"],
                     s3_prefix=sra_xml["s3_prefix"],
                     biosample_spuids=sra_xml["biosample_spuids"],
+                    biosample_titles=sra_xml.get("biosample_titles"),
+                    library_protocols=sra_xml.get("library_protocols"),
                     include_bioproject=set_n == 1,
                 )
                 write_sra_submission_xml(tree, xml_output)
@@ -3993,6 +4002,81 @@ class DB2Flattener:
                 "library uuid for the BioSample SPUID"
             )
         return spuids
+
+    def _library_construction_protocols(self, main_df, template) -> dict[str, str]:
+        """
+        {library @id: library_construction_protocol} for the SRA XML runs.
+
+        Fills the config template's {technology} (library_construction_technology
+        term name) and {feature_types} (sorted, ', '-joined) from each library's
+        MAIN rows. A library on several raw matrix files gives the same values.
+        """
+
+        def coalesce(field):
+            return self._coalesce_columns(
+                main_df, [f"{kind}_based_libraries_{field}" for kind in ("droplet", "plate")]
+            )
+
+        atids = coalesce("@id")
+        if atids is None:
+            return {}
+        technology = coalesce("library_construction_technology_term_name")
+        feature_types = coalesce("feature_types")
+        protocols = {}
+        for idx, atid in atids.items():
+            if is_empty(atid) or atid in protocols:
+                continue
+            values = {
+                "technology": None if technology is None else technology.at[idx],
+                "feature_types": None
+                if feature_types is None
+                else ", ".join(sorted({str(ft) for ft in to_items(feature_types.at[idx])})),
+            }
+            protocols[atid] = format_library_construction_protocol(template, values)
+        return protocols
+
+    def _biosample_titles(self, main_df, biosample_spuids) -> dict[str, str]:
+        """
+        {CRO group identifier: BioSample <Descriptor><Title>} for the SRA XML.
+
+        The GEO title without its library strategy: '<group>; <summary>; pooled;
+        <genetic modification strategy>'. A BioSample spans the group's GEX and
+        CRISPR (or ATAC) runs, so an assay name would only fit some of them; each
+        run's own title keeps it. Built from the rows of the library whose uuid
+        is the group's SPUID, i.e. the same library the BioSample stands for.
+        """
+        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
+        uuids = self._coalesce_columns(
+            main_df, [f"{kind}_based_libraries_uuid" for kind in ("droplet", "plate")]
+        )
+        if groups is None or uuids is None or not biosample_spuids:
+            return {}
+        keep = [
+            not is_empty(group) and biosample_spuids.get(str(group)) == uuid
+            for group, uuid in zip(groups, uuids, strict=True)
+        ]
+        source_cols = {
+            "raw_file_samples": "samples",
+            "raw_file_sample_uuids": "raw_file_sample_uuids",
+            "genetic_modifications_strategy": "genetic_modifications_strategy",
+            EXPERIMENTAL_CONDITION_SUMMARY_COL: EXPERIMENTAL_CONDITION_SUMMARY_COL,
+        }
+        frame = pd.DataFrame({"sample_name": groups[keep].astype(str)})
+        for col, name in source_cols.items():
+            if col in main_df.columns:
+                frame[name] = main_df.loc[keep, col]
+        if frame.empty:
+            return {}
+        if len(frame.columns) > 1:
+            frame = collapse_dataframe(frame, group_col="sample_name", sort=False)
+        else:
+            frame = frame.drop_duplicates()
+        return {
+            row["sample_name"]: DB2Flattener._geo_title(
+                row, name_col="sample_name", strategy_col="_no_strategy"
+            )
+            for _, row in frame.iterrows()
+        }
 
     @staticmethod
     def _is_controlled_term_field(field_name, references):
