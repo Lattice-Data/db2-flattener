@@ -13,7 +13,10 @@
   from the new `sra_submission.yaml` config (override with `--sra-xml-config`),
   and the BioProject title and description come from its `bioproject.title`
   and `bioproject.description` (dummy text by default, with a warning while
-  it is still in use). `<Hold>` defaults to one year from the
+  it is still in use). An optional `bioproject.accession` points every run at
+  an existing BioProject instead of creating one, and a BioSample whose
+  library dbxrefs hold a `Biomaterial:SAMN…` accession is referenced by it
+  instead of created again. `<Hold>` defaults to one year from the
   run date; `--sra-release-date` sets a different date. SRA files are listed by S3 URL:
   `s3://{--s3-bucket}/{--s3-prefix}/{filename}`. `--s3-prefix` is required, and
   the bucket defaults to `submissions-bcp-sra`. Each SequenceFileSet is one run

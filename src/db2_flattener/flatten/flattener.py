@@ -8,6 +8,7 @@ import pandas as pd
 
 from db2_flattener.flatten.biohub_version import next_biohub_version
 from db2_flattener.flatten.sra_xml import (
+    BIOSAMPLE_DBXREF_PREFIX,
     DEFAULT_S3_BUCKET,
     SRA_LIBRARY_KEY_COL,
     SRA_RUN_TEMPLATE_DEFAULTS,
@@ -255,6 +256,7 @@ class DB2Flattener:
             spuids = self._biosample_spuids(main_df)
             sra_xml_context["biosample_spuids"] = spuids
             sra_xml_context["biosample_titles"] = self._biosample_titles(main_df, spuids)
+            sra_xml_context["biosample_accessions"] = self._biosample_accessions(main_df, spuids)
             sra_xml_context["run_texts"] = self._sra_run_texts(
                 main_df, sra_xml_context["config"]["sra_run"]
             )
@@ -280,15 +282,19 @@ class DB2Flattener:
             # repeats both checks per set.
             split_sequence_file_set_rows(sra_files_df, sequence_file_set_df)
             sanitized_biosamples = sanitize_tabular_dataframe(sra_biosample_df)
-            check_biosample_organisms(sanitized_biosamples)
-            # The BioProject's organism, by sample_scope, from every set's BioSamples
-            sra_xml_context["project"] = {
-                **sra_xml_context["project"],
-                "organism": bioproject_organism(
-                    sanitized_biosamples,
-                    sra_xml_context["config"]["bioproject"]["sample_scope"],
-                ),
-            }
+            check_biosample_organisms(
+                sanitized_biosamples, existing=sra_xml_context["biosample_accessions"]
+            )
+            # The BioProject's organism, by sample_scope, from every set's BioSamples;
+            # an existing BioProject (bioproject.accession) is not created, so none
+            if is_empty(sra_xml_context["project"].get("accession")):
+                sra_xml_context["project"] = {
+                    **sra_xml_context["project"],
+                    "organism": bioproject_organism(
+                        sanitized_biosamples,
+                        sra_xml_context["config"]["bioproject"]["sample_scope"],
+                    ),
+                }
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         cro_orders = self._unique_cro_orders(main_df)
@@ -1939,6 +1945,7 @@ class DB2Flattener:
                     s3_prefix=sra_xml["s3_prefix"],
                     biosample_spuids=sra_xml["biosample_spuids"],
                     biosample_titles=sra_xml.get("biosample_titles"),
+                    biosample_accessions=sra_xml.get("biosample_accessions"),
                     run_texts=sra_xml.get("run_texts"),
                     include_bioproject=set_n == 1,
                 )
@@ -4105,6 +4112,57 @@ class DB2Flattener:
             lines.extend(f"  {label}" for label in labels)
             print("\n".join(lines))
         return texts
+
+    def _biosample_accessions(self, main_df, biosample_spuids) -> dict[str, str]:
+        """
+        {CRO group identifier: existing BioSample accession} for the SRA XML,
+        keyed, like _biosample_spuids, by the sanitized group id.
+
+        Read from the dbxrefs of the library the BioSample stands for (the one
+        whose uuid is the group's SPUID: GEX, else ATAC): an item
+        "Biomaterial:SAMN..." gives "SAMN...". A group with one is not created
+        again, and its runs reference it by accession; a group with none is
+        left out. Raises, naming the groups, when a library has more than one.
+        """
+        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
+        uuids = self._coalesce_columns(
+            main_df, [f"{kind}_based_libraries_uuid" for kind in ("droplet", "plate")]
+        )
+        dbxrefs = self._coalesce_columns(
+            main_df, [f"{kind}_based_libraries_dbxrefs" for kind in ("droplet", "plate")]
+        )
+        if groups is None or uuids is None or dbxrefs is None or not biosample_spuids:
+            return {}
+        prefix = "Biomaterial:"
+        found: dict[str, set[str]] = {}
+        for idx, group in groups.items():
+            if is_empty(group):
+                continue
+            key = self._xml_group_key(group)
+            if biosample_spuids.get(key) != uuids.at[idx]:
+                continue
+            for item in DB2Flattener._distinct_parts(dbxrefs.at[idx]):
+                if item.startswith(BIOSAMPLE_DBXREF_PREFIX):
+                    found.setdefault(key, set()).add(item[len(prefix) :])
+        problems = [
+            f"  {group}: {', '.join(sorted(accessions))}"
+            for group, accessions in sorted(found.items())
+            if len(accessions) > 1
+        ]
+        if problems:
+            raise ValueError(
+                "SRA XML: these CRO groups' libraries have more than one BioSample "
+                f"accession ({BIOSAMPLE_DBXREF_PREFIX}...) in dbxrefs:\n" + "\n".join(problems)
+            )
+        accessions = {group: next(iter(values)) for group, values in sorted(found.items())}
+        if accessions:
+            lines = [
+                f"SRA XML: {len(accessions)} BioSample(s) already exist (library dbxrefs); "
+                "they are not created again, and their runs reference the accession:"
+            ]
+            lines.extend(f"  {group}: {accession}" for group, accession in accessions.items())
+            print("\n".join(lines))
+        return accessions
 
     def _biosample_titles(self, main_df, biosample_spuids) -> dict[str, str]:
         """

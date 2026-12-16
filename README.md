@@ -102,7 +102,14 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   has dummy text for `submit/Test` runs, and a run that still uses it prints a
   `====WARNING====`; replace it (or pass `--sra-xml-config`) before a real
   submission. The run stops before writing any output if either is empty. Set 1 creates the BioProject, and later
-  sets point to it by SPUID (the MatrixFileSet uuid). Its `DataType` is
+  sets point to it by SPUID (the MatrixFileSet uuid).
+- To use a BioProject that already exists (from an earlier submission, or one
+  that loaded in a partly failed one), set `bioproject.accession` in the
+  config (`PRJNA…`). Then no set creates a BioProject, every run points to it
+  by `<PrimaryId db="BioProject">`, the title, description and sample_scope
+  are not used, and the run prints which BioProject it is using. Keep a real
+  accession in a per-study copy passed with `--sra-xml-config`, not the
+  packaged file. Its `DataType` is
   `raw sequence reads`, which fits every library type; each run's
   `library_strategy`, `library_source` and `library_selection` say what that
   run's reads are. `bioproject.data_type` in the config can change it, but only
@@ -143,6 +150,15 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   as its `sample_name` attribute. The run stops before writing any output if a
   group has more than one GEX (or ATAC) library, or neither. The XML step also
   stops if a library row has no SequenceFileSet, or a set has no files.
+- A BioSample that already exists at NCBI is not created again. Its accession
+  is read from the dbxrefs of the library the BioSample stands for (the GEX
+  library, or ATAC without GEX): an item `Biomaterial:SAMN…`. That group's
+  runs point to it by `<PrimaryId db="BioSample">`, and its organism is not
+  checked. Other libraries' dbxrefs (e.g. CRISPR) are not read. The run lists
+  the existing BioSamples it uses, and stops before writing any output if a
+  library has more than one `Biomaterial:SAMN…`. The `<Comment>` names only
+  what the submission creates (e.g. `SRA` when the BioProject and every
+  BioSample already exist).
 - The BioSample package is `Human.1.0` for Homo sapiens and
   `Model.organism.animal.1.0` for everything else. Its `<Descriptor><Title>` is
   the GEO title without the library strategy, e.g.

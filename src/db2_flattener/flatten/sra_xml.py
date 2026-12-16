@@ -92,6 +92,10 @@ PLACEHOLDER_BIOPROJECT_TEXT = {
 # Scopes whose BioProject needs <Organism>: bioproject.xsd says it "is required
 # for single and multiisolate projects", and NCBI rejects one without it
 SAMPLE_SCOPES_NEEDING_ORGANISM = ("eMonoisolate", "eMultiisolate")
+# A library dbxref naming its existing BioSample: Biomaterial:SAMN...
+BIOSAMPLE_DBXREF_PREFIX = "Biomaterial:SAMN"
+# An existing BioProject's accession: PRJNA (NCBI), PRJEB (ENA) or PRJDB (DDBJ)
+BIOPROJECT_ACCESSION_RE = re.compile(r"^PRJ(NA|EB|DB)\d+$")
 DEFAULT_S3_BUCKET = "submissions-bcp-sra"
 FILENAME_COL_RE = re.compile(r"^filename(\d*)$")
 # Hidden SRA_FILE column: the library_ID before CRISPR's .1, .2, … per-set suffix
@@ -132,6 +136,14 @@ def load_sra_submission_config(path=None) -> dict:
     if missing:
         raise ValueError(f"SRA submission config {config_path} is missing: {', '.join(missing)}")
     bioproject = config.setdefault("bioproject", {})
+    accession = bioproject.get("accession")
+    accession = None if is_empty(accession) else str(accession).strip()
+    if accession is not None and not BIOPROJECT_ACCESSION_RE.match(accession):
+        raise ValueError(
+            f"SRA submission config {config_path}: bioproject.accession {accession!r} is not "
+            "a BioProject accession (PRJNA, PRJEB or PRJDB followed by digits)"
+        )
+    bioproject["accession"] = accession
     sample_scope = bioproject.setdefault("sample_scope", DEFAULT_SAMPLE_SCOPE)
     if sample_scope not in BIOPROJECT_SAMPLE_SCOPES:
         raise ValueError(
@@ -207,6 +219,15 @@ def _spuid(parent, namespace, value):
 
 def _identifier(parent, namespace, value):
     _spuid(ET.SubElement(parent, "Identifier"), namespace, value)
+
+
+def _attribute_ref(parent, namespace, target, spuid=None, accession=None):
+    """<AttributeRefId name=target>: by accession (<PrimaryId>) when given, else by SPUID."""
+    ref = ET.SubElement(ET.SubElement(parent, "AttributeRefId", name=target), "RefId")
+    if is_empty(accession):
+        _spuid(ref, namespace, spuid)
+    else:
+        ET.SubElement(ref, "PrimaryId", db=target).text = _text(accession)
 
 
 def _filename_columns(columns) -> list[str]:
@@ -337,6 +358,14 @@ def _biosample_spuid(biosample_spuids: dict, sample_name):
     return spuid
 
 
+def _run_biosample_ref(biosample_spuids: dict, biosample_accessions: dict, sample_name):
+    """(spuid, accession) a run's BioSample reference uses: the accession when it exists."""
+    accession = biosample_accessions.get(sample_name)
+    if not is_empty(accession):
+        return None, accession
+    return _biosample_spuid(biosample_spuids, sample_name), None
+
+
 def bioproject_organism(biosample_df: pd.DataFrame, sample_scope: str) -> str | None:
     """
     The BioProject's <Organism>, from the order's BioSample organisms (all sets),
@@ -376,14 +405,17 @@ def bioproject_organism(biosample_df: pd.DataFrame, sample_scope: str) -> str | 
     return organisms[0] if len(organisms) == 1 else None
 
 
-def check_biosample_organisms(biosample_df: pd.DataFrame) -> None:
+def check_biosample_organisms(biosample_df: pd.DataFrame, existing=None) -> None:
     """
     Raise, naming every BioSample (sample_name) with no *organism, since
-    biosample.xsd requires <Organism>. The flattener runs this before writing
-    any output; build_sra_submission_xml runs it again.
+    biosample.xsd requires <Organism>. BioSamples named in existing (already
+    at NCBI, so not created) are skipped. The flattener runs this before
+    writing any output; build_sra_submission_xml runs it again.
     """
     if biosample_df is None or biosample_df.empty or BIOSAMPLE_ID_COL not in biosample_df.columns:
         return
+    if existing:
+        biosample_df = biosample_df[~biosample_df[BIOSAMPLE_ID_COL].isin(list(existing))]
     organisms = (
         biosample_df[BIOSAMPLE_ORGANISM_COL]
         if BIOSAMPLE_ORGANISM_COL in biosample_df.columns
@@ -426,8 +458,8 @@ def _add_biosample_action(root, namespace, row: pd.Series, spuid, title=None):
 def _add_files_action(
     root,
     namespace,
-    project_spuid,
-    biosample_spuid,
+    project,
+    biosample,
     row: pd.Series,
     filename_cols,
     s3_location,
@@ -461,9 +493,10 @@ def _add_files_action(
                 ET.SubElement(
                     add_files, "Attribute", name="library_construction_protocol"
                 ).text = _text(protocol)
-    for target, spuid in (("BioProject", project_spuid), ("BioSample", biosample_spuid)):
-        ref = ET.SubElement(add_files, "AttributeRefId", name=target)
-        _spuid(ET.SubElement(ref, "RefId"), namespace, spuid)
+    _attribute_ref(
+        add_files, namespace, "BioProject", project.get("spuid"), project.get("accession")
+    )
+    _attribute_ref(add_files, namespace, "BioSample", *biosample)
     _identifier(add_files, namespace, run_spuid)
 
 
@@ -477,6 +510,7 @@ def build_sra_submission_xml(
     s3_prefix: str,
     biosample_spuids: dict,
     biosample_titles: dict | None = None,
+    biosample_accessions: dict | None = None,
     run_texts: dict | None = None,
     s3_bucket: str = DEFAULT_S3_BUCKET,
     include_bioproject: bool = True,
@@ -486,12 +520,17 @@ def build_sra_submission_xml(
 
     project holds the BioProject's spuid, title, description and, where its
     sample_scope calls for one, organism (bioproject_organism). When
-    include_bioproject is False the project is only referenced by SPUID.
+    include_bioproject is False the project is only referenced by SPUID. With
+    project["accession"] (the config's bioproject.accession) no set creates
+    the BioProject, and every run references it by that accession.
     biosample_spuids maps each sample_name (CRO group) to its BioSample SPUID,
     the group's GEX library uuid (ATAC without GEX). files_df has one row per
     run, as split_sequence_file_set_rows makes it, and each run's SPUID is its
     SequenceFileSet uuid. A missing one raises. biosample_titles maps each
     sample_name to its <Descriptor><Title>; a group without one uses its name.
+    biosample_accessions maps a sample_name to an existing BioSample accession
+    (from library dbxrefs): that BioSample is not created, and its runs
+    reference it by <PrimaryId>. The <Comment> lists only what is created.
     run_texts maps a library @id (SRA_LIBRARY_ATID_COL) to its filled sra_run
     templates, {"design_description": ..., "library_construction_protocol": ...};
     a filled TSV design_description overrides only that one.
@@ -499,18 +538,29 @@ def build_sra_submission_xml(
     """
     namespace = config["spuid_namespace"]
     root = ET.Element("Submission")
-    comment = "BP(1.0)+BS(1.0)+SRA" if include_bioproject else "BS(1.0)+SRA"
-    _add_description(root, config, release_date, comment)
+    # An existing BioProject (project["accession"]) or BioSample (in
+    # biosample_accessions) is only referenced, never created
+    include_bioproject = include_bioproject and is_empty(project.get("accession"))
+    biosample_accessions = biosample_accessions or {}
+    new_biosamples = []
+    if biosample_df is not None and BIOSAMPLE_ID_COL in biosample_df.columns:
+        new_biosamples = [
+            row
+            for _, row in biosample_df.iterrows()
+            if not is_empty(row[BIOSAMPLE_ID_COL])
+            and is_empty(biosample_accessions.get(row[BIOSAMPLE_ID_COL]))
+        ]
+    parts = ["BP(1.0)"] if include_bioproject else []
+    parts += ["BS(1.0)"] if new_biosamples else []
+    _add_description(root, config, release_date, "+".join([*parts, "SRA"]))
     if include_bioproject:
         _add_bioproject_action(root, config, project)
 
-    check_biosample_organisms(biosample_df)
-    if biosample_df is not None and BIOSAMPLE_ID_COL in biosample_df.columns:
-        for _, row in biosample_df.iterrows():
-            if not is_empty(row[BIOSAMPLE_ID_COL]):
-                spuid = _biosample_spuid(biosample_spuids, row[BIOSAMPLE_ID_COL])
-                title = (biosample_titles or {}).get(row[BIOSAMPLE_ID_COL])
-                _add_biosample_action(root, namespace, row, spuid, title)
+    check_biosample_organisms(biosample_df, existing=biosample_accessions)
+    for row in new_biosamples:
+        spuid = _biosample_spuid(biosample_spuids, row[BIOSAMPLE_ID_COL])
+        title = (biosample_titles or {}).get(row[BIOSAMPLE_ID_COL])
+        _add_biosample_action(root, namespace, row, spuid, title)
 
     if files_df is not None and "library_ID" in files_df.columns:
         filename_cols = _filename_columns(files_df.columns)
@@ -519,8 +569,10 @@ def build_sra_submission_xml(
                 _add_files_action(
                     root,
                     namespace,
-                    project["spuid"],
-                    _biosample_spuid(biosample_spuids, row.get("sample_name")),
+                    project,
+                    _run_biosample_ref(
+                        biosample_spuids, biosample_accessions, row.get("sample_name")
+                    ),
                     row,
                     filename_cols,
                     (s3_bucket, s3_prefix),
@@ -539,8 +591,20 @@ def bioproject_from_config(config: dict, matrix_file_set: dict) -> dict:
     uuid. Raises when either text is empty, since NCBI requires both, and
     warns when either is still sra_submission.yaml's dummy text
     (PLACEHOLDER_BIOPROJECT_TEXT).
+
+    With bioproject.accession set, the XML references that existing
+    BioProject instead of creating one, so title and description are not
+    used or checked: {"spuid": ..., "accession": ...}.
     """
     bioproject = config.get("bioproject") or {}
+    matrix_file_set = matrix_file_set or {}
+    accession = bioproject.get("accession")
+    if not is_empty(accession):
+        print(
+            f"SRA XML: using existing BioProject {accession} (bioproject.accession); "
+            "no BioProject is created, and its title and description are not used."
+        )
+        return {"spuid": matrix_file_set.get("uuid"), "accession": accession}
     title = bioproject.get("title")
     description = bioproject.get("description")
     missing = [
@@ -564,7 +628,6 @@ def bioproject_from_config(config: dict, matrix_file_set: dict) -> dict:
             "has the dummy text from sra_submission.yaml; fine for submit/Test, but replace "
             "it (or pass --sra-xml-config) before a real submission."
         )
-    matrix_file_set = matrix_file_set or {}
     return {
         "spuid": matrix_file_set.get("uuid"),
         "title": str(title).strip(),

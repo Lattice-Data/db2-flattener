@@ -34,7 +34,16 @@ spuid_namespace: Lattice
 # values below are dummies for submit/Test runs, and a run that still has them
 # prints a warning: replace them here, or in the file --sra-xml-config names,
 # before a real submission. The BioProject's SPUID is the MatrixFileSet uuid.
+#
+# accession: optional. An existing BioProject's accession (PRJNA..., PRJEB...
+# or PRJDB...). When set, no SRA set creates a BioProject: every run points
+# to this one by accession, and title, description and sample_scope are not
+# used (data_type neither). Leave it blank to create a new BioProject.
+# Accessions from submit/Test exist only there, so clear it before a real
+# submission, and keep a real one in a per-study copy (--sra-xml-config)
+# rather than here, so the next study's runs don't land in it.
 bioproject:
+  accession: PRJNA678077
   title: "An example title"
   description: "An example description"
   sample_scope: eMultiisolate

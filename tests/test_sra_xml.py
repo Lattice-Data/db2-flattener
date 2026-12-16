@@ -1,7 +1,9 @@
 """SRA submission XML built from the SRA biosample and file sheets."""
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -35,16 +37,24 @@ BIOSAMPLE_SPUIDS = {"S1": "s1-gex-uuid", "S2": "s2-gex-uuid"}
 
 
 def config():
-    return load_sra_submission_config()
+    """The packaged config without its bioproject.accession, which a submitter may fill in."""
+    cfg = load_sra_submission_config()
+    cfg["bioproject"]["accession"] = None
+    return cfg
 
 
-def filled_config_path(tmp_path):
-    """The packaged config with a BioProject title and description filled in."""
+def filled_config_path(tmp_path, accession=None):
+    """
+    The packaged config with a BioProject title and description filled in, and
+    bioproject.accession set to accession (blank by default, whatever the
+    packaged file holds).
+    """
     # beside tmp_path, so tests that check tmp_path stays empty still can
     path = tmp_path.parent / f"{tmp_path.name}_sra_filled.yaml"
     text = DEFAULT_CONFIG_PATH.read_text()
     for field, value in (("title", "T"), ("description", "D")):
         text = text.replace(f'"{PLACEHOLDER_BIOPROJECT_TEXT[field]}"', value)
+    text = re.sub(r"(?m)^  accession:.*$", f"  accession: {accession or ''}", text)
     path.write_text(text)
     return path
 
@@ -233,6 +243,89 @@ def test_packaged_dummy_bioproject_text_warns(capsys):
     cfg["bioproject"]["title"] = "Real title"
     bioproject_from_config(cfg, {"uuid": "u1"})
     assert "BioProject bioproject.description still" in capsys.readouterr().out
+
+
+def base_config_text():
+    return (
+        "organization:\n  name: Org\n  contact: a@b.org\n  first: A\n  last: B\n"
+        "spuid_namespace: NS\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("", None), ("PRJNA123456", "PRJNA123456"), ("' PRJEB42 '", "PRJEB42"), ("PRJDB7", "PRJDB7")],
+)
+def test_config_bioproject_accession(tmp_path, value, expected):
+    path = tmp_path / "sra.yaml"
+    path.write_text(base_config_text() + f"bioproject:\n  accession: {value}\n")
+    assert load_sra_submission_config(path)["bioproject"]["accession"] == expected
+
+
+@pytest.mark.parametrize("value", ["SAMN123", "PRJNA", "prjna123", "PRJNA12x"])
+def test_config_rejects_a_malformed_bioproject_accession(tmp_path, value):
+    path = tmp_path / "sra.yaml"
+    path.write_text(base_config_text() + f"bioproject:\n  accession: {value}\n")
+    with pytest.raises(ValueError, match="is not a BioProject accession"):
+        load_sra_submission_config(path)
+
+
+def test_bioproject_accession_skips_title_and_description(capsys):
+    cfg = config()
+    cfg["bioproject"].update(accession="PRJNA123456", title="", description=None)
+    assert bioproject_from_config(cfg, {"uuid": "u1"}) == {
+        "spuid": "u1",
+        "accession": "PRJNA123456",
+    }
+    out = capsys.readouterr().out
+    assert "using existing BioProject PRJNA123456" in out
+    assert "WARNING" not in out
+
+
+def test_existing_bioproject_is_referenced_by_accession_not_created():
+    root = build_sra_submission_xml(
+        biosample_df(),
+        files_df(),
+        config=config(),
+        project={"spuid": "mfs-uuid", "accession": "PRJNA123456"},
+        release_date=RELEASE,
+        s3_prefix="p",
+        biosample_spuids=BIOSAMPLE_SPUIDS,
+    ).getroot()
+    assert root.find("Action/AddData[@target_db='BioProject']") is None
+    assert root.findtext("Description/Comment") == "BS(1.0)+SRA"
+    runs = root.findall("Action/AddFiles")
+    assert runs
+    for run in runs:
+        bp_ref = run.find("AttributeRefId[@name='BioProject']/RefId")
+        assert bp_ref.find("SPUID") is None
+        assert bp_ref.find("PrimaryId").get("db") == "BioProject"
+        assert bp_ref.findtext("PrimaryId") == "PRJNA123456"
+        # BioSamples are still created here, so referenced by SPUID
+        assert run.find("AttributeRefId[@name='BioSample']/RefId/SPUID") is not None
+
+
+def test_flatten_with_bioproject_accession_skips_the_organism_check(tmp_path, monkeypatch):
+    """A mixed-species order stops an eMultiisolate BioProject, but not an existing one."""
+    flattener = mixed_species_flattener(tmp_path, monkeypatch)
+    path = filled_config_path(tmp_path, accession="PRJNA123456")
+
+    def no_organism(*args, **kwargs):
+        raise AssertionError("bioproject_organism called for an existing BioProject")
+
+    class ReachedOutput(Exception):
+        pass
+
+    def stop(self, *args, **kwargs):
+        raise ReachedOutput
+
+    monkeypatch.setattr("db2_flattener.flatten.flattener.bioproject_organism", no_organism)
+    # The organism check runs before any output folder; reaching one means it passed
+    monkeypatch.setattr(Path, "mkdir", stop)
+    with pytest.raises(ReachedOutput):
+        flattener.flatten_matrix_file_set(
+            "u", biohub_version="v1", sra_xml=True, s3_prefix="p", sra_xml_config=path
+        )
 
 
 def test_blank_bioproject_text_stops_the_run():
@@ -1005,7 +1098,7 @@ def test_build_refuses_isolate_scope_bioproject_without_organism():
         )
 
 
-def test_flatten_stops_before_writing_on_a_multi_species_multiisolate_order(tmp_path, monkeypatch):
+def mixed_species_flattener(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     flattener = DB2Flattener.__new__(DB2Flattener)
     flattener.gatherer = type(
@@ -1048,7 +1141,11 @@ def test_flatten_stops_before_writing_on_a_multi_species_multiisolate_order(tmp_
             "_sequence_file_set_uuids": [["set-1"], ["set-2"]],
         }
     )
+    return flattener
 
+
+def test_flatten_stops_before_writing_on_a_multi_species_multiisolate_order(tmp_path, monkeypatch):
+    flattener = mixed_species_flattener(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="eMultiisolate needs one organism"):
         flattener.flatten_matrix_file_set(
             "u",
@@ -1058,3 +1155,122 @@ def test_flatten_stops_before_writing_on_a_multi_species_multiisolate_order(tmp_
             sra_xml_config=filled_config_path(tmp_path),
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def with_dbxrefs(row, dbxrefs, kind="droplet"):
+    return {**row, f"{kind}_based_libraries_dbxrefs": dbxrefs}
+
+
+def test_biosample_accession_comes_from_the_biosample_librarys_dbxrefs(capsys):
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            with_dbxrefs(
+                library_row("G1", "g1-gex", ["Gene Expression"]),
+                ["Biomaterial:SAMN111", "SRA:SRX1"],
+            ),
+            # the CRISPR library is not the BioSample's library, so its dbxrefs are ignored
+            with_dbxrefs(
+                library_row("G1", "g1-cri", ["CRISPR Guide Capture"]), ["Biomaterial:SAMN999"]
+            ),
+            # no GEX: the ATAC library stands for the BioSample
+            with_dbxrefs(
+                library_row("G2", "g2-atac", ["Chromatin Accessibility (ATAC)"]),
+                ["Biomaterial:SAMN222"],
+            ),
+            # only Biomaterial:SAMN... counts
+            with_dbxrefs(library_row("G3", "g3-gex", ["Gene Expression"]), ["Biomaterial:SAMEA3"]),
+            library_row("G4", "g4-gex", ["Gene Expression"]),
+        ]
+    )
+    spuids = flattener._biosample_spuids(main_df)
+    assert spuids["G2"] == "g2-atac"
+    assert flattener._biosample_accessions(main_df, spuids) == {
+        "G1": "SAMN111",
+        "G2": "SAMN222",
+    }
+    out = capsys.readouterr().out
+    assert "2 BioSample(s) already exist" in out
+    assert "G1: SAMN111" in out
+
+
+def test_biosample_accession_same_library_on_several_rows_is_one():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    row = with_dbxrefs(library_row("G1", "g1-gex", ["Gene Expression"]), ["Biomaterial:SAMN1"])
+    main_df = pd.DataFrame([row, row])
+    spuids = flattener._biosample_spuids(main_df)
+    assert flattener._biosample_accessions(main_df, spuids) == {"G1": "SAMN1"}
+
+
+def test_biosample_with_two_accessions_stops():
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame(
+        [
+            with_dbxrefs(
+                library_row("G1", "g1-gex", ["Gene Expression"]),
+                ["Biomaterial:SAMN1", "Biomaterial:SAMN2"],
+            )
+        ]
+    )
+    spuids = flattener._biosample_spuids(main_df)
+    with pytest.raises(ValueError, match="more than one BioSample accession.*\n  G1: SAMN1, SAMN2"):
+        flattener._biosample_accessions(main_df, spuids)
+
+
+def test_no_dbxrefs_column_means_no_existing_biosamples(capsys):
+    """MAIN has no dbxrefs column when no library in the order has dbxrefs."""
+    flattener = DB2Flattener.__new__(DB2Flattener)
+    main_df = pd.DataFrame([library_row("G1", "g1-gex", ["Gene Expression"])])
+    assert flattener._biosample_accessions(main_df, flattener._biosample_spuids(main_df)) == {}
+    assert "already exist" not in capsys.readouterr().out
+
+
+def test_existing_biosample_is_referenced_by_accession_not_created():
+    # S1 already exists, so its missing organism does not matter
+    bio = biosample_df().assign(**{"*organism": [None, "Mus musculus"]})
+    root = build_sra_submission_xml(
+        bio,
+        files_df(),
+        config=config(),
+        project=PROJECT,
+        release_date=RELEASE,
+        s3_prefix="p",
+        biosample_spuids=BIOSAMPLE_SPUIDS,
+        biosample_accessions={"S1": "SAMN111"},
+    ).getroot()
+    created = root.findall("Action/AddData[@target_db='BioSample']")
+    assert [a.findtext(".//SampleId/SPUID") for a in created] == ["s2-gex-uuid"]
+    assert root.findtext("Description/Comment") == "BP(1.0)+BS(1.0)+SRA"
+    first, second = root.findall("Action/AddFiles")
+    s1_ref = first.find("AttributeRefId[@name='BioSample']/RefId")
+    assert s1_ref.find("SPUID") is None
+    assert s1_ref.find("PrimaryId").get("db") == "BioSample"
+    assert s1_ref.findtext("PrimaryId") == "SAMN111"
+    assert second.findtext("AttributeRefId[@name='BioSample']/RefId/SPUID") == "s2-gex-uuid"
+
+
+def test_existing_bioproject_and_biosamples_give_a_runs_only_submission():
+    root = build_sra_submission_xml(
+        biosample_df(),
+        files_df(),
+        config=config(),
+        project={"spuid": "mfs-uuid", "accession": "PRJNA123456"},
+        release_date=RELEASE,
+        s3_prefix="p",
+        biosample_spuids=BIOSAMPLE_SPUIDS,
+        biosample_accessions={"S1": "SAMN111", "S2": "SAMN222"},
+    ).getroot()
+    assert root.findall("Action/AddData") == []
+    assert root.findtext("Description/Comment") == "SRA"
+    refs = [
+        run.findtext("AttributeRefId[@name='BioSample']/RefId/PrimaryId")
+        for run in root.findall("Action/AddFiles")
+    ]
+    assert refs == ["SAMN111", "SAMN222"]
+
+
+def test_organism_check_skips_existing_biosamples():
+    bio = pd.DataFrame({"sample_name": ["S1", "S2"], "*organism": [None, None]})
+    check_biosample_organisms(bio, existing={"S1": "SAMN1", "S2": "SAMN2"})
+    with pytest.raises(ValueError, match=": S2$"):
+        check_biosample_organisms(bio, existing={"S1": "SAMN1"})
