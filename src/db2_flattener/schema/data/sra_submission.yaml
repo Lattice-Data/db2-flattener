@@ -1,0 +1,66 @@
+# Submitter details for the SRA submission XML (SRA/set{N}/submission.xml).
+# Fills <Submission><Description>. Override with --sra-xml-config PATH.
+organization:
+  name: Lattice, Department of Biomedical Data Science, Stanford University
+  contact: lattice-ncbi@stanford.edu
+  first: Lattice
+  last: Info
+
+# spuid_namespace on every SPUID in the XML (BioProject, BioSamples, SRA runs).
+spuid_namespace: Lattice
+
+# The BioProject's <Descriptor>, <ProjectTypeSubmission sample_scope> and
+# <IntendedDataTypeSet><DataType>.
+#
+# sample_scope: the scope and purity of the study's samples. One of
+# bioproject.xsd's values; anything else stops the run. The BioProject's
+# <Organism> comes from the order's BioSample organisms, as the scope says:
+#   eMonoisolate   one or more isolated organisms/individuals   Organism required:
+#   eMultiisolate  one species, many individuals                every BioSample must
+#                                                               share one, else the run stops
+#   eMultispecies  samples from more than one species           no Organism
+#   eEnvironment   species content unknown (microbiome, etc.)   Organism if all
+#   eSynthetic     synthetic material                           BioSamples share one,
+#   eSingleCell    not defined in the schema; confirm with      else none
+#                  NCBI before using
+#   eOther         explain it in the project description
+#
+# data_type: one of bioproject.xsd's values (BIOPROJECT_DATA_TYPES in
+# sra_xml.py). "raw sequence reads" covers every library type; each SRA run's
+# library_strategy/source/selection says which.
+#
+# title / description: the BioProject's <Title> and <Description>. NCBI needs
+# both; --sra-xml stops before writing anything while either is blank. The
+# values below are dummies for submit/Test runs, and a run that still has them
+# prints a warning: replace them here, or in the file --sra-xml-config names,
+# before a real submission. The BioProject's SPUID is the MatrixFileSet uuid.
+#
+# accession: optional. An existing BioProject's accession (PRJNA..., PRJEB...
+# or PRJDB...). When set, no SRA set creates a BioProject: every run points
+# to this one by accession, and title, description and sample_scope are not
+# used (data_type neither). Leave it blank to create a new BioProject.
+# Accessions from submit/Test exist only there, so clear it before a real
+# submission, and keep a real one in a per-study copy (--sra-xml-config)
+# rather than here, so the next study's runs don't land in it.
+bioproject:
+  accession: PRJNA678077
+  title: "An example title"
+  description: "An example description"
+  sample_scope: eMultiisolate
+  data_type: raw sequence reads
+
+# Each SRA run's design_description (required: the library's goal and setup)
+# and library_construction_protocol (how it was built). XML only; the TSV's
+# design_description stays blank, and a value typed there replaces only the
+# XML's design_description. Placeholders, filled per library (a library on
+# several MAIN rows gets each one's distinct values):
+#   {technology}                     library_construction_technology,
+#                                    e.g. 10x gene expression flex v1
+#   {feature_types}                  e.g. Gene Expression or CRISPR Guide Capture
+#   {genetic_modification_strategy}  e.g. CRISPR interference screen
+#   {experimental_condition}         experimental conditions summary
+# A blank value leaves out its "; " separator.
+sra_run:
+  design_description: "{feature_types} library; {genetic_modification_strategy}; {experimental_condition}"
+  library_construction_protocol: "{technology}; {feature_types}"
+  

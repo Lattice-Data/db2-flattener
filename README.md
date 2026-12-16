@@ -87,7 +87,85 @@ python flatten.py -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/o
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/
 python -m db2_flattener -u <matrix-file-set-uuid> -m db2_demo -b 2
 db2-flattener -u <matrix-file-set-uuid> -m db2_demo -s s3://bucket/path/to/order/ --force-only-warning
+db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix orders/AN1/fastq --sra-release-date 2027-06-30
 ```
+
+`--sra-xml` also writes an NCBI submission XML for each SRA set, in the format of
+[NCBI's BioProject + BioSample + SRA sample](https://github.com/ncbi/submission-schema/blob/master/sra/samples/sra.submission.bs.bp.run.xml):
+
+- `<Description>` (organization name, contact email, first and last name) and
+  the `spuid_namespace` come from
+  [`sra_submission.yaml`](src/db2_flattener/schema/data/sra_submission.yaml).
+  Pass `--sra-xml-config PATH` to use a different file.
+- The BioProject title and description are `bioproject.title` and
+  `bioproject.description` in the config. The packaged `sra_submission.yaml`
+  has dummy text for `submit/Test` runs, and a run that still uses it prints a
+  `====WARNING====`; replace it (or pass `--sra-xml-config`) before a real
+  submission. The run stops before writing any output if either is empty. Set 1 creates the BioProject, and later
+  sets point to it by SPUID (the MatrixFileSet uuid).
+- To use a BioProject that already exists (from an earlier submission, or one
+  that loaded in a partly failed one), set `bioproject.accession` in the
+  config (`PRJNA…`). Then no set creates a BioProject, every run points to it
+  by `<PrimaryId db="BioProject">`, the title, description and sample_scope
+  are not used, and the run prints which BioProject it is using. Keep a real
+  accession in a per-study copy passed with `--sra-xml-config`, not the
+  packaged file. Its `DataType` is
+  `raw sequence reads`, which fits every library type; each run's
+  `library_strategy`, `library_source` and `library_selection` say what that
+  run's reads are. `bioproject.data_type` in the config can change it, but only
+  to a value NCBI's `bioproject.xsd` accepts.
+- The BioProject's `sample_scope` comes from the config's
+  `bioproject.sample_scope` (default `eMultiisolate`; `sra_submission.yaml`
+  lists the accepted values). It decides the BioProject's `<Organism>`, taken
+  from the order's BioSample organisms: `eMonoisolate` and `eMultiisolate`
+  require one shared organism, and the run stops before writing anything if the
+  BioSamples have several or none; `eMultispecies` leaves it out (with a
+  warning if every BioSample is one species); any other scope adds it when all
+  BioSamples share one.
+- `<Hold release_date>` is one year from the run date. Use `--sra-release-date
+  YYYY-MM-DD` (it must be after today) to pick a different date.
+- Each SRA file is listed as `<File cloud_url="s3://{bucket}/{prefix}/{filename}">`
+  with `DataType` `sra-run-fastq`. The filename is the one in `sra_file_setN.tsv`.
+  `--s3-prefix` (the subdirectories the fastq files are in) is required with
+  `--sra-xml`. `--s3-bucket` defaults to `submissions-bcp-sra`.
+- The XML has one run (`AddFiles`) per SequenceFileSet, listing only that
+  set's files. A GEX library with several SequenceFileSets, which is one row in
+  `sra_file_setN.tsv`, becomes several runs. Every run of a library has the
+  unsuffixed `library_ID` as its `library_name`.
+- Each run's `design_description` (SRA's required "goal and setup of the
+  library") and `library_construction_protocol` (how the library was built)
+  come from the config's `sra_run` templates of the same names, filled per
+  library from all its MAIN rows: `{technology}`
+  (library_construction_technology), `{feature_types}`,
+  `{genetic_modification_strategy}` (e.g. `CRISPR interference screen`) and
+  `{experimental_condition}` (experimental conditions summary). The defaults
+  give e.g. `CRISPR Guide Capture library; CRISPR interference screen; IFNg`
+  and `10x gene expression flex v1; CRISPR Guide Capture`; a blank value drops
+  its `; `. A non-blank `design_description` in `sra_file_setN.tsv` replaces
+  only the XML's `design_description`; the TSV column itself stays blank.
+- SPUIDs are uuids, so they stay unique across orders: each run's is its
+  SequenceFileSet's uuid, and each BioSample's is the uuid of its CRO group's
+  GEX library (or ATAC library when the group has no GEX). Runs point to their
+  group's BioSample through that uuid, and the BioSample keeps the group name
+  as its `sample_name` attribute. The run stops before writing any output if a
+  group has more than one GEX (or ATAC) library, or neither. The XML step also
+  stops if a library row has no SequenceFileSet, or a set has no files.
+- A BioSample that already exists at NCBI is not created again. Its accession
+  is read from the dbxrefs of the library the BioSample stands for (the GEX
+  library, or ATAC without GEX): an item `Biomaterial:SAMN…`. That group's
+  runs point to it by `<PrimaryId db="BioSample">`, and its organism is not
+  checked. Other libraries' dbxrefs (e.g. CRISPR) are not read. The run lists
+  the existing BioSamples it uses, and stops before writing any output if a
+  library has more than one `Biomaterial:SAMN…`. The `<Comment>` names only
+  what the submission creates (e.g. `SRA` when the BioProject and every
+  BioSample already exist).
+- The BioSample package is `Human.1.0` for Homo sapiens and
+  `Model.organism.animal.1.0` for everything else. Its `<Descriptor><Title>` is
+  the GEO title without the library strategy, e.g.
+  `cohort1_batch2_1; pooled; CRISPR interference screen`, since one BioSample
+  covers its group's GEX and CRISPR runs. Every other non-empty biosample
+  column becomes an attribute, with the leading `*` dropped. A BioSample with
+  no organism stops the run.
 
 Layout:
 
@@ -100,9 +178,11 @@ Layout:
     md5_checksums.tsv                    # tab-separated; file name, file checksum: RawMatrixFile geo_file_name and md5sum; omitted when no files
     {gm_alias}_guide_metadata.csv        # copy of each BIOHUB guide template
   SRA/
-    sra_biosample_setN.tsv               # paired with sra_file_setN; ≤4.8 TB per set
-    sra_file_setN.tsv                    # sample_name groups packed under 4.8 TB
-    sra_sequence_fileset_setN.tsv        # library_ID, sequence_file_set_uuid; one row per set
+    setN/                                # one folder per set; ≤4.8 TB of files each
+      sra_biosample_setN.tsv             # paired with sra_file_setN
+      sra_file_setN.tsv                  # sample_name groups packed under 4.8 TB
+      sra_sequence_fileset_setN.tsv      # library_ID, sequence_file_set_uuid; one row per set
+      submission.xml                     # only with --sra-xml; BioProject (set 1) + BioSample + SRA files
   BIOHUB/
     samples_template_setN_v#.csv         # one per GeneticModification; set1 when none; own v#
     guide_template_setN_v#.csv           # matching guide TabularFile; omitted when empty/missing; own v#
