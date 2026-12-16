@@ -97,14 +97,24 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   the `spuid_namespace` come from
   [`sra_submission.yaml`](src/db2_flattener/schema/data/sra_submission.yaml).
   Pass `--sra-xml-config PATH` to use a different file.
-- The BioProject title is the MatrixFileSet's `submitter_comment`, and its
-  description is the MatrixFileSet's `description`. The run stops before
-  writing any output if either is empty. Set 1 creates the BioProject, and later
+- The BioProject title and description are `bioproject.title` and
+  `bioproject.description` in the config. The packaged `sra_submission.yaml`
+  has dummy text for `submit/Test` runs, and a run that still uses it prints a
+  `====WARNING====`; replace it (or pass `--sra-xml-config`) before a real
+  submission. The run stops before writing any output if either is empty. Set 1 creates the BioProject, and later
   sets point to it by SPUID (the MatrixFileSet uuid). Its `DataType` is
   `raw sequence reads`, which fits every library type; each run's
   `library_strategy`, `library_source` and `library_selection` say what that
   run's reads are. `bioproject.data_type` in the config can change it, but only
   to a value NCBI's `bioproject.xsd` accepts.
+- The BioProject's `sample_scope` comes from the config's
+  `bioproject.sample_scope` (default `eMultiisolate`; `sra_submission.yaml`
+  lists the accepted values). It decides the BioProject's `<Organism>`, taken
+  from the order's BioSample organisms: `eMonoisolate` and `eMultiisolate`
+  require one shared organism, and the run stops before writing anything if the
+  BioSamples have several or none; `eMultispecies` leaves it out (with a
+  warning if every BioSample is one species); any other scope adds it when all
+  BioSamples share one.
 - `<Hold release_date>` is one year from the run date. Use `--sra-release-date
   YYYY-MM-DD` (it must be after today) to pick a different date.
 - Each SRA file is listed as `<File cloud_url="s3://{bucket}/{prefix}/{filename}">`
@@ -115,15 +125,17 @@ db2-flattener -u <matrix-file-set-uuid> -m db2_demo -b 1 --sra-xml --s3-prefix o
   set's files. A GEX library with several SequenceFileSets, which is one row in
   `sra_file_setN.tsv`, becomes several runs. Every run of a library has the
   unsuffixed `library_ID` as its `library_name`.
-- Each run's `design_description` and `library_construction_protocol` (the
-  same text under both names: the TSV template asks for the first, NCBI's
-  sample XMLs use the second, and no schema says which the XML route reads)
-  come from the config's `sra_run.library_construction_protocol` template,
-  filled per library:
-  `{technology}` (library_construction_technology) and `{feature_types}`. The
-  default gives e.g. `10x gene expression flex v1; CRISPR Guide Capture`. A
-  non-blank `design_description` in `sra_file_setN.tsv` wins; the TSV column
-  itself stays blank.
+- Each run's `design_description` (SRA's required "goal and setup of the
+  library") and `library_construction_protocol` (how the library was built)
+  come from the config's `sra_run` templates of the same names, filled per
+  library from all its MAIN rows: `{technology}`
+  (library_construction_technology), `{feature_types}`,
+  `{genetic_modification_strategy}` (e.g. `CRISPR interference screen`) and
+  `{experimental_condition}` (experimental conditions summary). The defaults
+  give e.g. `CRISPR Guide Capture library; CRISPR interference screen; IFNg`
+  and `10x gene expression flex v1; CRISPR Guide Capture`; a blank value drops
+  its `; `. A non-blank `design_description` in `sra_file_setN.tsv` replaces
+  only the XML's `design_description`; the TSV column itself stays blank.
 - SPUIDs are uuids, so they stay unique across orders: each run's is its
   SequenceFileSet's uuid, and each BioSample's is the uuid of its CRO group's
   GEX library (or ATAC library when the group has no GEX). Runs point to their

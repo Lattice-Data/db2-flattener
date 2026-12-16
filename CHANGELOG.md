@@ -11,8 +11,9 @@
 - New `--sra-xml` flag also writes `SRA/set{N}/submission.xml`, an NCBI
   BioProject + BioSample + SRA submission for each SRA set. The submitter comes
   from the new `sra_submission.yaml` config (override with `--sra-xml-config`),
-  and the BioProject title and description come from the MatrixFileSet's
-  `submitter_comment` and `description`. `<Hold>` defaults to one year from the
+  and the BioProject title and description come from its `bioproject.title`
+  and `bioproject.description` (dummy text by default, with a warning while
+  it is still in use). `<Hold>` defaults to one year from the
   run date; `--sra-release-date` sets a different date. SRA files are listed by S3 URL:
   `s3://{--s3-bucket}/{--s3-prefix}/{filename}`. `--s3-prefix` is required, and
   the bucket defaults to `submissions-bcp-sra`. Each SequenceFileSet is one run
@@ -21,10 +22,13 @@
   group's GEX library uuid (ATAC when the group has no GEX). The BioSample title
   is the GEO title without the library strategy, and the BioProject `DataType`
   is `raw sequence reads`, checked against NCBI's allowed values. Each run's
-  `design_description` and `library_construction_protocol` (same text) are built
-  from the config's `sra_run.library_construction_protocol` template
-  (`{technology}; {feature_types}` by default); the TSV's `design_description`
-  stays blank.
+  `design_description` and `library_construction_protocol` come from their own
+  `sra_run` templates in the config: `{feature_types} library;
+  {genetic_modification_strategy}; {experimental_condition}` and
+  `{technology}; {feature_types}` by default. The TSV's `design_description`
+  stays blank. The BioProject's `sample_scope` is checked against NCBI's values
+  and decides its `<Organism>`: required (one shared BioSample organism) for
+  `eMonoisolate` / `eMultiisolate`, left out for `eMultispecies`.
 
 - GEO `source` now also reads Source titles from cell lines, organoids and
   primary cell cultures, not just tissues.

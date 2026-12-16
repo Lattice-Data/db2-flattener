@@ -82,7 +82,8 @@ def main() -> None:
         action="store_true",
         help="Also write SRA/set{N}/submission.xml (BioProject + BioSample + "
         "SRA files) for each SRA set. The BioProject title and description "
-        "are the MatrixFileSet's submitter_comment and description.",
+        "come from the SRA submission config's bioproject.title and "
+        "bioproject.description.",
     )
     parser.add_argument(
         "--sra-release-date",

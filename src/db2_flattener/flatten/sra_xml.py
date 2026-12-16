@@ -41,11 +41,10 @@ SRA_FILE_ATTRIBUTE_MAP = {
     "library_source": "library_source",
     "library_selection": "library_selection",
     "library_layout": "library_layout",
-    # Both SRA Experiment fields: the TSV template's design_description fills the
-    # required DESIGN_DESCRIPTION, and NCBI's sample XMLs use
-    # library_construction_protocol. No schema says which names the XML route
-    # reads, so the same text goes under both.
-    "design_description": ("design_description", "library_construction_protocol"),
+    # SRA Experiment's required DESIGN_DESCRIPTION; a blank TSV value falls back
+    # to the config's sra_run.design_description template. The optional
+    # library_construction_protocol (its own template) is written right after.
+    "design_description": "design_description",
 }
 SRA_FILE_DATA_TYPE = "sra-run-fastq"
 # bioproject.xsd's IntendedDataTypeSet/DataType values; NCBI rejects anything else.
@@ -73,6 +72,26 @@ BIOPROJECT_DATA_TYPES = (
     "other",
 )
 DEFAULT_BIOPROJECT_DATA_TYPE = "raw sequence reads"
+# bioproject.xsd's ProjectTypeSubmission sample_scope values
+BIOPROJECT_SAMPLE_SCOPES = (
+    "eMonoisolate",
+    "eMultiisolate",
+    "eMultispecies",
+    "eEnvironment",
+    "eSynthetic",
+    "eSingleCell",
+    "eOther",
+)
+DEFAULT_SAMPLE_SCOPE = "eMultiisolate"
+# sra_submission.yaml's dummy bioproject.title / description; a run that still
+# has them gets a warning, since a real submission would make them public
+PLACEHOLDER_BIOPROJECT_TEXT = {
+    "title": "An example title",
+    "description": "An example description",
+}
+# Scopes whose BioProject needs <Organism>: bioproject.xsd says it "is required
+# for single and multiisolate projects", and NCBI rejects one without it
+SAMPLE_SCOPES_NEEDING_ORGANISM = ("eMonoisolate", "eMultiisolate")
 DEFAULT_S3_BUCKET = "submissions-bcp-sra"
 FILENAME_COL_RE = re.compile(r"^filename(\d*)$")
 # Hidden SRA_FILE column: the library_ID before CRISPR's .1, .2, … per-set suffix
@@ -81,9 +100,20 @@ SRA_LIBRARY_KEY_COL = "_sra_library_id"
 SRA_SEQUENCE_FILE_SET_UUID_COL = "_sequence_file_set_uuid"
 # Column split_sequence_file_set_rows adds: the set's library @id
 SRA_LIBRARY_ATID_COL = "_library_atid"
-# sra_run.library_construction_protocol placeholders, filled per library
-PROTOCOL_FIELDS = ("technology", "feature_types")
-DEFAULT_LIBRARY_CONSTRUCTION_PROTOCOL = "{technology}; {feature_types}"
+# sra_run template placeholders, filled per library
+TEMPLATE_FIELDS = (
+    "technology",
+    "feature_types",
+    "genetic_modification_strategy",
+    "experimental_condition",
+)
+# sra_run keys -> default template; each becomes the run attribute of that name
+SRA_RUN_TEMPLATE_DEFAULTS = {
+    "design_description": (
+        "{feature_types} library; {genetic_modification_strategy}; {experimental_condition}"
+    ),
+    "library_construction_protocol": "{technology}; {feature_types}",
+}
 
 
 def load_sra_submission_config(path=None) -> dict:
@@ -102,6 +132,12 @@ def load_sra_submission_config(path=None) -> dict:
     if missing:
         raise ValueError(f"SRA submission config {config_path} is missing: {', '.join(missing)}")
     bioproject = config.setdefault("bioproject", {})
+    sample_scope = bioproject.setdefault("sample_scope", DEFAULT_SAMPLE_SCOPE)
+    if sample_scope not in BIOPROJECT_SAMPLE_SCOPES:
+        raise ValueError(
+            f"SRA submission config {config_path}: bioproject.sample_scope {sample_scope!r} "
+            f"is not one NCBI accepts: {', '.join(BIOPROJECT_SAMPLE_SCOPES)}"
+        )
     data_type = bioproject.setdefault("data_type", DEFAULT_BIOPROJECT_DATA_TYPE)
     if data_type not in BIOPROJECT_DATA_TYPES:
         raise ValueError(
@@ -110,39 +146,41 @@ def load_sra_submission_config(path=None) -> dict:
         )
     sra_run = config.get("sra_run") or {}
     config["sra_run"] = sra_run
-    template = sra_run.setdefault(
-        "library_construction_protocol", DEFAULT_LIBRARY_CONSTRUCTION_PROTOCOL
-    )
-    try:
-        format_library_construction_protocol(template, {})
-    except (KeyError, IndexError, ValueError) as err:
-        raise ValueError(
-            f"SRA submission config {config_path}: sra_run.library_construction_protocol "
-            f"{template!r} can only use {{{'}, {'.join(PROTOCOL_FIELDS)}}}: {err}"
-        ) from None
+    for key, default in SRA_RUN_TEMPLATE_DEFAULTS.items():
+        template = sra_run.setdefault(key, default)
+        try:
+            format_sra_run_template(template, {})
+        except (KeyError, IndexError, ValueError) as err:
+            raise ValueError(
+                f"SRA submission config {config_path}: sra_run.{key} {template!r} can only "
+                f"use {{{'}, {'.join(TEMPLATE_FIELDS)}}}: {err}"
+            ) from None
     return config
 
 
-def protocol_template_fields(template) -> list[str]:
+def template_fields(template) -> list[str]:
     """The {placeholder} names template uses, in order."""
     if is_empty(template):
         return []
     return [name for _, name, _, _ in string.Formatter().parse(str(template)) if name]
 
 
-def format_library_construction_protocol(template, values: dict) -> str:
+def format_sra_run_template(template, values: dict) -> str:
     """
-    Fill template's {technology} / {feature_types} from values, dropping
-    separators an empty value leaves at either end. A missing value, None, NaN
-    or pd.NA is blank, never the text "nan".
+    Fill an sra_run template's placeholders (TEMPLATE_FIELDS) from values. A
+    missing value, None, NaN or pd.NA is blank, never the text "nan", and the
+    '; ' separators a blank leaves behind, at the ends or in the middle, are
+    dropped.
     """
     if is_empty(template):
         return ""
     filled = {
         field: "" if is_empty(values.get(field)) else _text(values[field])
-        for field in PROTOCOL_FIELDS
+        for field in TEMPLATE_FIELDS
     }
-    return str(template).format(**filled).strip(" ;,")
+    text = str(template).format(**filled)
+    pieces = (piece.strip(" ,") for piece in text.split(";"))
+    return "; ".join(piece for piece in pieces if piece)
 
 
 def default_release_date(today: date | None = None) -> date:
@@ -271,11 +309,21 @@ def _add_bioproject_action(root, config, project):
     ET.SubElement(ET.SubElement(descriptor, "Description"), "p").text = _text(
         project["description"]
     )
+    sample_scope = bp_cfg.get("sample_scope", DEFAULT_SAMPLE_SCOPE)
+    organism = project.get("organism")
+    if sample_scope in SAMPLE_SCOPES_NEEDING_ORGANISM and is_empty(organism):
+        raise ValueError(
+            f"SRA XML: BioProject sample_scope {sample_scope} needs an organism; see "
+            "bioproject_organism"
+        )
     submission = ET.SubElement(
         ET.SubElement(project_el, "ProjectType"),
         "ProjectTypeSubmission",
-        sample_scope=bp_cfg.get("sample_scope", "eMultiisolate"),
+        sample_scope=sample_scope,
     )
+    # bioproject.xsd order: Organism, then IntendedDataTypeSet
+    if not is_empty(organism):
+        ET.SubElement(ET.SubElement(submission, "Organism"), "OrganismName").text = _text(organism)
     ET.SubElement(ET.SubElement(submission, "IntendedDataTypeSet"), "DataType").text = bp_cfg.get(
         "data_type", DEFAULT_BIOPROJECT_DATA_TYPE
     )
@@ -287,6 +335,45 @@ def _biosample_spuid(biosample_spuids: dict, sample_name):
     if is_empty(spuid):
         raise ValueError(f"SRA XML has no BioSample SPUID (library uuid) for {sample_name}")
     return spuid
+
+
+def bioproject_organism(biosample_df: pd.DataFrame, sample_scope: str) -> str | None:
+    """
+    The BioProject's <Organism>, from the order's BioSample organisms (all sets),
+    by sample_scope:
+
+    - eMonoisolate / eMultiisolate need one: every BioSample must share a single
+      organism, else this raises, naming them.
+    - eMultispecies has none, since one <Organism> cannot name several species;
+      a warning flags an order whose BioSamples all share one organism.
+    - Any other scope gets the organism when every BioSample shares one, else none.
+    """
+    organisms = []
+    if biosample_df is not None and BIOSAMPLE_ORGANISM_COL in biosample_df.columns:
+        organisms = sorted(
+            {
+                _text(organism)
+                for organism in biosample_df[BIOSAMPLE_ORGANISM_COL]
+                if not is_empty(organism)
+            }
+        )
+    if sample_scope in SAMPLE_SCOPES_NEEDING_ORGANISM:
+        if len(organisms) == 1:
+            return organisms[0]
+        found = ", ".join(organisms) if organisms else "none"
+        raise ValueError(
+            f"SRA XML: BioProject sample_scope {sample_scope} needs one organism, but the "
+            f"BioSamples have {len(organisms)} ({found}). Use sample_scope eMultispecies "
+            "(--sra-xml-config) for a multi-species order."
+        )
+    if sample_scope == "eMultispecies":
+        if len(organisms) == 1:
+            print(
+                f"====WARNING==== BioProject sample_scope is eMultispecies, but every BioSample "
+                f"is {organisms[0]}; eMultiisolate or eMonoisolate may fit better"
+            )
+        return None
+    return organisms[0] if len(organisms) == 1 else None
 
 
 def check_biosample_organisms(biosample_df: pd.DataFrame) -> None:
@@ -344,7 +431,7 @@ def _add_files_action(
     row: pd.Series,
     filename_cols,
     s3_location,
-    protocol=None,
+    run_texts=None,
 ):
     run_spuid = row.get(SRA_SEQUENCE_FILE_SET_UUID_COL)
     if is_empty(run_spuid):
@@ -356,19 +443,24 @@ def _add_files_action(
         cloud_url = s3_cloud_url(*s3_location, row[col])
         file_el = ET.SubElement(add_files, "File", cloud_url=cloud_url)
         ET.SubElement(file_el, "DataType").text = SRA_FILE_DATA_TYPE
-    for col, names in SRA_FILE_ATTRIBUTE_MAP.items():
+    run_texts = run_texts or {}
+    for col, name in SRA_FILE_ATTRIBUTE_MAP.items():
         value = row.get(col)
-        # A blank design_description falls back to the config-built protocol
+        # A blank design_description falls back to the config template's text
         if col == "design_description" and is_empty(value):
-            value = protocol
-        if is_empty(value):
-            continue
-        text = _text(value)
-        # SRA's controlled vocabulary spells layouts PAIRED / SINGLE
-        if col == "library_layout":
-            text = text.upper()
-        for name in (names,) if isinstance(names, str) else names:
+            value = run_texts.get("design_description")
+        if not is_empty(value):
+            text = _text(value)
+            # SRA's controlled vocabulary spells layouts PAIRED / SINGLE
+            if col == "library_layout":
+                text = text.upper()
             ET.SubElement(add_files, "Attribute", name=name).text = text
+        if col == "design_description":
+            protocol = run_texts.get("library_construction_protocol")
+            if not is_empty(protocol):
+                ET.SubElement(
+                    add_files, "Attribute", name="library_construction_protocol"
+                ).text = _text(protocol)
     for target, spuid in (("BioProject", project_spuid), ("BioSample", biosample_spuid)):
         ref = ET.SubElement(add_files, "AttributeRefId", name=target)
         _spuid(ET.SubElement(ref, "RefId"), namespace, spuid)
@@ -385,22 +477,24 @@ def build_sra_submission_xml(
     s3_prefix: str,
     biosample_spuids: dict,
     biosample_titles: dict | None = None,
-    library_protocols: dict | None = None,
+    run_texts: dict | None = None,
     s3_bucket: str = DEFAULT_S3_BUCKET,
     include_bioproject: bool = True,
 ) -> ET.ElementTree:
     """
     The <Submission> tree for one SRA set.
 
-    project holds the BioProject's spuid, title and description. When
+    project holds the BioProject's spuid, title, description and, where its
+    sample_scope calls for one, organism (bioproject_organism). When
     include_bioproject is False the project is only referenced by SPUID.
     biosample_spuids maps each sample_name (CRO group) to its BioSample SPUID,
     the group's GEX library uuid (ATAC without GEX). files_df has one row per
     run, as split_sequence_file_set_rows makes it, and each run's SPUID is its
     SequenceFileSet uuid. A missing one raises. biosample_titles maps each
     sample_name to its <Descriptor><Title>; a group without one uses its name.
-    library_protocols maps a library @id (SRA_LIBRARY_ATID_COL) to the run's
-    library_construction_protocol, used where design_description is blank.
+    run_texts maps a library @id (SRA_LIBRARY_ATID_COL) to its filled sra_run
+    templates, {"design_description": ..., "library_construction_protocol": ...};
+    a filled TSV design_description overrides only that one.
     Each SRA file is a <File cloud_url="s3://{s3_bucket}/{s3_prefix}/{filename}">.
     """
     namespace = config["spuid_namespace"]
@@ -430,7 +524,7 @@ def build_sra_submission_xml(
                     row,
                     filename_cols,
                     (s3_bucket, s3_prefix),
-                    protocol=(library_protocols or {}).get(row.get(SRA_LIBRARY_ATID_COL)),
+                    run_texts=(run_texts or {}).get(row.get(SRA_LIBRARY_ATID_COL)),
                 )
 
     tree = ET.ElementTree(root)
@@ -438,26 +532,44 @@ def build_sra_submission_xml(
     return tree
 
 
-def bioproject_from_matrix_file_set(matrix_file_set: dict) -> dict:
+def bioproject_from_config(config: dict, matrix_file_set: dict) -> dict:
     """
-    BioProject spuid/title/description from a MatrixFileSet: title is its
-    submitter_comment, description its description, spuid its uuid. Raises when
-    either text field is empty, since NCBI requires both.
+    BioProject spuid/title/description: title and description are the config's
+    bioproject.title and bioproject.description, spuid the MatrixFileSet's
+    uuid. Raises when either text is empty, since NCBI requires both, and
+    warns when either is still sra_submission.yaml's dummy text
+    (PLACEHOLDER_BIOPROJECT_TEXT).
     """
-    matrix_file_set = matrix_file_set or {}
-    title = matrix_file_set.get("submitter_comment")
-    description = matrix_file_set.get("description")
+    bioproject = config.get("bioproject") or {}
+    title = bioproject.get("title")
+    description = bioproject.get("description")
     missing = [
-        field
-        for field, value in (("submitter_comment", title), ("description", description))
+        f"bioproject.{field}"
+        for field, value in (("title", title), ("description", description))
         if is_empty(value)
     ]
     if missing:
         raise ValueError(
-            f"SRA XML needs the MatrixFileSet's {' and '.join(missing)} for the BioProject "
-            f"title and description; MatrixFileSet {matrix_file_set.get('uuid')} has none"
+            f"SRA XML needs {' and '.join(missing)} in the SRA submission config "
+            "(sra_submission.yaml, or the file --sra-xml-config names)"
         )
-    return {"spuid": matrix_file_set["uuid"], "title": title, "description": description}
+    placeholders = [
+        f"bioproject.{field}"
+        for field, value in (("title", title), ("description", description))
+        if str(value).strip() == PLACEHOLDER_BIOPROJECT_TEXT[field]
+    ]
+    if placeholders:
+        print(
+            f"====WARNING==== SRA XML BioProject {' and '.join(placeholders)} still "
+            "has the dummy text from sra_submission.yaml; fine for submit/Test, but replace "
+            "it (or pass --sra-xml-config) before a real submission."
+        )
+    matrix_file_set = matrix_file_set or {}
+    return {
+        "spuid": matrix_file_set.get("uuid"),
+        "title": str(title).strip(),
+        "description": str(description).strip(),
+    }
 
 
 def write_sra_submission_xml(tree: ET.ElementTree, path) -> None:

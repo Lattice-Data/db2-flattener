@@ -10,14 +10,16 @@ from db2_flattener.flatten.biohub_version import next_biohub_version
 from db2_flattener.flatten.sra_xml import (
     DEFAULT_S3_BUCKET,
     SRA_LIBRARY_KEY_COL,
-    bioproject_from_matrix_file_set,
+    SRA_RUN_TEMPLATE_DEFAULTS,
+    bioproject_from_config,
+    bioproject_organism,
     build_sra_submission_xml,
     check_biosample_organisms,
     default_release_date,
-    format_library_construction_protocol,
+    format_sra_run_template,
     load_sra_submission_config,
-    protocol_template_fields,
     split_sequence_file_set_rows,
+    template_fields,
     write_sra_submission_xml,
 )
 from db2_flattener.gather import lattice as DB2lattice
@@ -242,19 +244,19 @@ class DB2Flattener:
                 raise ValueError(
                     "sra_xml needs s3_prefix: the S3 prefix the fastq files live under"
                 )
+            sra_config = load_sra_submission_config(sra_xml_config)
             sra_xml_context = {
                 "s3_bucket": s3_bucket,
                 "s3_prefix": s3_prefix,
-                "config": load_sra_submission_config(sra_xml_config),
-                "project": bioproject_from_matrix_file_set(complete_data.get("matrix_file_set")),
+                "config": sra_config,
+                "project": bioproject_from_config(sra_config, complete_data.get("matrix_file_set")),
                 "release_date": sra_release_date or default_release_date(),
             }
             spuids = self._biosample_spuids(main_df)
             sra_xml_context["biosample_spuids"] = spuids
             sra_xml_context["biosample_titles"] = self._biosample_titles(main_df, spuids)
-            sra_xml_context["library_protocols"] = self._library_construction_protocols(
-                main_df,
-                sra_xml_context["config"]["sra_run"]["library_construction_protocol"],
+            sra_xml_context["run_texts"] = self._sra_run_texts(
+                main_df, sra_xml_context["config"]["sra_run"]
             )
 
         # Fail before creating output dirs on libraries the GEO sheet can't represent.
@@ -277,7 +279,16 @@ class DB2Flattener:
             # a set with no files, or a BioSample with no organism; the writer
             # repeats both checks per set.
             split_sequence_file_set_rows(sra_files_df, sequence_file_set_df)
-            check_biosample_organisms(sanitize_tabular_dataframe(sra_biosample_df))
+            sanitized_biosamples = sanitize_tabular_dataframe(sra_biosample_df)
+            check_biosample_organisms(sanitized_biosamples)
+            # The BioProject's organism, by sample_scope, from every set's BioSamples
+            sra_xml_context["project"] = {
+                **sra_xml_context["project"],
+                "organism": bioproject_organism(
+                    sanitized_biosamples,
+                    sra_xml_context["config"]["bioproject"]["sample_scope"],
+                ),
+            }
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         cro_orders = self._unique_cro_orders(main_df)
@@ -1928,7 +1939,7 @@ class DB2Flattener:
                     s3_prefix=sra_xml["s3_prefix"],
                     biosample_spuids=sra_xml["biosample_spuids"],
                     biosample_titles=sra_xml.get("biosample_titles"),
-                    library_protocols=sra_xml.get("library_protocols"),
+                    run_texts=sra_xml.get("run_texts"),
                     include_bioproject=set_n == 1,
                 )
                 write_sra_submission_xml(tree, xml_output)
@@ -4023,14 +4034,18 @@ class DB2Flattener:
             )
         return spuids
 
-    def _library_construction_protocols(self, main_df, template) -> dict[str, str]:
+    def _sra_run_texts(self, main_df, templates: dict) -> dict[str, dict[str, str]]:
         """
-        {library @id: library_construction_protocol} for the SRA XML runs.
+        {library @id: {sra_run key: text}} for the SRA XML runs: each of
+        SRA_RUN_TEMPLATE_DEFAULTS' keys (design_description,
+        library_construction_protocol) filled from its config template.
 
-        Fills the config template's {technology} (library_construction_technology
-        term name) and {feature_types} (sorted, ', '-joined) from each library's
-        MAIN rows. A library on several raw matrix files gives the same values.
-        A library missing a value the template uses (DB2 does not require
+        Placeholders come from all of the library's MAIN rows, distinct values
+        sorted: {technology} (library_construction_technology term name) and
+        {feature_types} ', '-joined; {genetic_modification_strategy} (mapped
+        through GENETIC_PERTURBATION_MAP) and {experimental_condition}
+        (experimental conditions summary) '; '-joined. A library missing a
+        value a template uses (DB2 does not require
         library_construction_technology) gets it blank, and a warning names it.
         """
 
@@ -4042,38 +4057,54 @@ class DB2Flattener:
         atids = coalesce("@id")
         if atids is None:
             return {}
-        technology = coalesce("library_construction_technology_term_name")
-        feature_types = coalesce("feature_types")
-        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
-        used = protocol_template_fields(template)
+        parts = DB2Flattener._distinct_parts
         sources = {
-            "technology": "library_construction_technology",
-            "feature_types": "feature_types",
+            "technology": ("library_construction_technology", ", "),
+            "feature_types": ("feature_types", ", "),
+            "genetic_modification_strategy": ("genetic_modifications_strategy", "; "),
+            "experimental_condition": (EXPERIMENTAL_CONDITION_SUMMARY_COL, "; "),
         }
-        protocols = {}
-        missing: dict[str, list[str]] = {}
+        columns = {
+            "technology": coalesce("library_construction_technology_term_name"),
+            "feature_types": coalesce("feature_types"),
+            "genetic_modification_strategy": main_df.get("genetic_modifications_strategy"),
+            "experimental_condition": main_df.get(EXPERIMENTAL_CONDITION_SUMMARY_COL),
+        }
+        groups = self._coalesce_columns(main_df, LIBRARY_GROUP_ID_COLS)
+        rows: dict[str, list] = {}
         for idx, atid in atids.items():
-            if is_empty(atid) or atid in protocols:
-                continue
-            types = [] if feature_types is None else to_items(feature_types.at[idx])
-            values = {
-                "technology": None if technology is None else technology.at[idx],
-                "feature_types": ", ".join(sorted({str(ft) for ft in types if not is_empty(ft)})),
+            if not is_empty(atid):
+                rows.setdefault(atid, []).append(idx)
+
+        texts = {}
+        missing: dict[tuple[str, str], list[str]] = {}
+        for atid, idxs in rows.items():
+            values = {}
+            for field, column in columns.items():
+                cells = [] if column is None else [column.at[idx] for idx in idxs]
+                items = sorted({part for cell in cells for part in parts(cell)})
+                if field == "genetic_modification_strategy":
+                    items = list(dict.fromkeys(GENETIC_PERTURBATION_MAP.get(i, i) for i in items))
+                values[field] = sources[field][1].join(items)
+            texts[atid] = {
+                key: format_sra_run_template(template, values)
+                for key, template in templates.items()
+                if key in SRA_RUN_TEMPLATE_DEFAULTS
             }
-            protocols[atid] = format_library_construction_protocol(template, values)
-            group = None if groups is None else groups.at[idx]
+            group = None if groups is None else groups.at[idxs[0]]
             label = str(atid) if is_empty(group) else f"{group} ({atid})"
-            for field in used:
-                if is_empty(values.get(field)):
-                    missing.setdefault(sources.get(field, field), []).append(label)
-        for source, labels in missing.items():
+            for key in texts[atid]:
+                for field in template_fields(templates[key]):
+                    if is_empty(values.get(field)):
+                        missing.setdefault((key, sources[field][0]), []).append(label)
+        for (key, source), labels in missing.items():
             lines = [
                 f"====WARNING==== {len(labels)} library(ies) have no {source}; their SRA XML "
-                "library_construction_protocol leaves it blank:"
+                f"{key} leaves it blank:"
             ]
             lines.extend(f"  {label}" for label in labels)
             print("\n".join(lines))
-        return protocols
+        return texts
 
     def _biosample_titles(self, main_df, biosample_spuids) -> dict[str, str]:
         """
