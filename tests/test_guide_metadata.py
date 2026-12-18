@@ -33,6 +33,19 @@ GUIDE_ROWS = pd.DataFrame(
     }
 )
 
+# Lattice metadata sheet layout: note lines above the header, plus a comment
+# line between rows. Row g3 has '#' inside fields, which must be kept.
+COMMENTED_TSV = (
+    "#Lattice guide metadata\tv1\n"
+    "#Describe each guide below\n"
+    "  #indented note\n"
+    "guide_id\tguide_protospacer\tguide_role\tguide_PAM\tguide_target_gene_id\tguide_target_gene_name\textra_col\n"
+    "g1\tACGT\ttargeting\tNGG\tENSG1\tGENE1\tdrop-me\n"
+    "#This\trow\tshould\tbe\tignored\twhen\tloading\n"
+    "g2\tTGCA\tnon-targeting\tNGG\t\t\tdrop-me\n"
+    "g3\tAC#GT\ttargeting\tNGG\tENSG3\tGENE#3\tnote #1\n"
+)
+
 GM_AAA = "/genetic_modifications/aaa/"
 GM_BBB = "/genetic_modifications/bbb/"
 LIB_A = "/droplet_based_libraries/lib-a/"
@@ -551,25 +564,20 @@ def test_download_file_uses_lattice_download_url(monkeypatch):
 
 
 def test_read_tabular_file_uses_s3_uri(monkeypatch):
-    def fake_read_csv(path, sep=None):
-        assert path == GUIDE_FILE["s3_uri"]
-        assert sep == "\t"
-        return GUIDE_ROWS.copy()
+    def fake_read_s3_text(s3_uri):
+        assert s3_uri == GUIDE_FILE["s3_uri"]
+        return "guide_id\tguide_role\ng1\ttargeting\ng2\tnon-targeting\n"
 
-    monkeypatch.setattr("db2_flattener.gather.lattice.pd.read_csv", fake_read_csv)
+    monkeypatch.setattr("db2_flattener.gather.lattice._read_s3_text", fake_read_s3_text)
     result = read_tabular_file(GUIDE_FILE, connection=None)
     assert list(result["guide_id"]) == ["g1", "g2"]
 
 
 def test_read_tabular_file_falls_back_to_lattice(monkeypatch, capsys):
-    real_read_csv = pd.read_csv
+    def fake_read_s3_text(s3_uri):
+        raise PermissionError("AccessDenied")
 
-    def fake_read_csv(path, sep=None):
-        if isinstance(path, str) and path.startswith("s3://"):
-            raise PermissionError("AccessDenied")
-        return real_read_csv(path, sep=sep)
-
-    monkeypatch.setattr("db2_flattener.gather.lattice.pd.read_csv", fake_read_csv)
+    monkeypatch.setattr("db2_flattener.gather.lattice._read_s3_text", fake_read_s3_text)
     monkeypatch.setattr(
         "db2_flattener.gather.lattice.download_file",
         lambda object_id, connection: b"guide_id\tguide_role\ng1\ttargeting\n",
@@ -588,6 +596,46 @@ def test_read_tabular_file_sniffs_tsv_without_format_hints(monkeypatch):
     result = read_tabular_file({"@id": "/tabular_files/abc/"}, connection=SimpleNamespace())
     assert list(result.columns) == ["guide_id", "guide_role"]
     assert list(result["guide_id"]) == ["g1"]
+
+
+def assert_commented_tsv_loaded(result):
+    assert list(result.columns) == list(GUIDE_ROWS.columns)
+    assert list(result["guide_id"]) == ["g1", "g2", "g3"]
+    assert list(result["guide_role"]) == ["targeting", "non-targeting", "targeting"]
+    # A '#' inside a field is data, not the start of a comment.
+    g3 = result.iloc[2]
+    assert g3["guide_protospacer"] == "AC#GT"
+    assert g3["guide_target_gene_name"] == "GENE#3"
+    assert g3["extra_col"] == "note #1"
+
+
+@pytest.mark.parametrize(
+    "file_info",
+    [
+        pytest.param({"@id": "/tabular_files/abc/"}, id="sniffed"),
+        pytest.param({"@id": "/tabular_files/abc/", "file_format": "tsv"}, id="file_format_tsv"),
+    ],
+)
+def test_read_tabular_file_ignores_comment_lines_from_download(monkeypatch, file_info):
+    monkeypatch.setattr(
+        "db2_flattener.gather.lattice.download_file",
+        lambda object_id, connection: COMMENTED_TSV.encode(),
+    )
+    assert_commented_tsv_loaded(read_tabular_file(file_info, connection=SimpleNamespace()))
+
+
+def test_read_tabular_file_ignores_comment_lines_from_s3(monkeypatch):
+    monkeypatch.setattr("db2_flattener.gather.lattice._read_s3_text", lambda s3_uri: COMMENTED_TSV)
+    assert_commented_tsv_loaded(read_tabular_file(GUIDE_FILE, connection=None))
+
+
+def test_read_tabular_file_strips_utf8_bom_before_comment(monkeypatch):
+    monkeypatch.setattr(
+        "db2_flattener.gather.lattice.download_file",
+        lambda object_id, connection: b"\xef\xbb\xbf" + COMMENTED_TSV.encode(),
+    )
+    file_info = {"@id": "/tabular_files/abc/", "file_format": "tsv"}
+    assert_commented_tsv_loaded(read_tabular_file(file_info, connection=SimpleNamespace()))
 
 
 def test_biohub_set_prefers_gathered_tabular_file(monkeypatch):
@@ -613,9 +661,9 @@ def test_create_guide_metadata_reuses_resolved_file_info(monkeypatch):
 
 
 def test_read_tabular_file_requires_id_when_s3_fails(monkeypatch):
-    def fake_read_csv(path, sep=None):
+    def fake_read_s3_text(s3_uri):
         raise PermissionError("AccessDenied")
 
-    monkeypatch.setattr("db2_flattener.gather.lattice.pd.read_csv", fake_read_csv)
+    monkeypatch.setattr("db2_flattener.gather.lattice._read_s3_text", fake_read_s3_text)
     with pytest.raises(ValueError, match="neither a readable s3_uri nor an @id"):
         read_tabular_file({"s3_uri": "s3://bucket/missing.tsv"}, connection=None)
