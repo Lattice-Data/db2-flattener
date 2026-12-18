@@ -4,6 +4,7 @@ import sys
 from collections import Counter
 from urllib.parse import urljoin
 
+import fsspec
 import pandas as pd
 import requests
 
@@ -164,8 +165,28 @@ def _separator_for_file(file_info):
 def _read_csv_kwargs(file_info):
     sep = _separator_for_file(file_info)
     if sep is None:
-        return {"sep": None, "comment": "#", "engine": "python"}
-    return {"sep": sep, "comment": "#"}
+        return {"sep": None, "engine": "python"}
+    return {"sep": sep}
+
+
+def _drop_comment_lines(text):
+    """
+    Drop whole lines whose first non-blank character is '#'.
+
+    pandas' comment="#" would also cut a row at a '#' in the middle of a
+    field (e.g. a gene name "GENE#1"), so only full comment lines go here.
+    """
+    lines = text.splitlines(keepends=True)
+    return "".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+def _read_text_table(text, read_kwargs):
+    return pd.read_csv(io.StringIO(_drop_comment_lines(text)), **read_kwargs)
+
+
+def _read_s3_text(s3_uri):
+    with fsspec.open(s3_uri, "rt", encoding="utf-8-sig") as handle:
+        return handle.read()
 
 
 def download_file(object_id, connection):
@@ -185,6 +206,8 @@ def read_tabular_file(file_info, connection):
     Read a TabularFile-like dict into a DataFrame without writing to disk.
 
     Tries fsspec/s3fs on s3_uri first, then Lattice @@download into memory.
+    Lines starting with '#' (e.g. the Lattice metadata sheet's header notes)
+    are skipped; a '#' inside a field is kept.
     """
     read_kwargs = _read_csv_kwargs(file_info)
     s3_uri = file_info.get("s3_uri")
@@ -192,7 +215,7 @@ def read_tabular_file(file_info, connection):
 
     if s3_uri:
         try:
-            return pd.read_csv(s3_uri, **read_kwargs)
+            return _read_text_table(_read_s3_text(s3_uri), read_kwargs)
         except Exception as exc:
             print(
                 f"Warning: fsspec read of {s3_uri} failed ({exc}); "
@@ -203,4 +226,4 @@ def read_tabular_file(file_info, connection):
         raise ValueError("guide RNA file has neither a readable s3_uri nor an @id")
 
     content = download_file(object_id, connection)
-    return pd.read_csv(io.BytesIO(content), **read_kwargs)
+    return _read_text_table(content.decode("utf-8-sig"), read_kwargs)
